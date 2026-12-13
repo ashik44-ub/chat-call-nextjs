@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getCall, updateCall } from "@/lib/store";
+import { createCallMessage, getCall, updateCall } from "@/lib/store";
 import { currentUser } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
@@ -10,6 +10,8 @@ type Kind = "offer" | "answer" | "ice" | "accept" | "reject" | "cancel" | "end";
  * Signaling channel (polling-based, works on serverless):
  *   caller -> offer, ice, cancel (while ringing), end
  *   callee -> accept, reject, answer, ice, end
+ * When a call reaches a terminal state, a Messenger-style call-history
+ * entry is inserted into the chat thread.
  */
 export async function POST(
   req: Request,
@@ -72,5 +74,8 @@ export async function POST(
   }
 
   await updateCall(call);
+  if (["rejected", "cancelled", "ended"].includes(call.status)) {
+    await createCallMessage(call);
+  }
   return NextResponse.json({ ok: true, status: call.status });
 }

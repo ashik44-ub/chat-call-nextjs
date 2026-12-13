@@ -17,7 +17,11 @@ export async function GET() {
     incoming: {
       callId: call._id,
       type: call.type,
-      caller: { id: call.callerId, name: caller?.name ?? "Unknown" },
+      caller: {
+        id: call.callerId,
+        name: caller?.name ?? "Unknown",
+        photo: caller?.photo ?? "",
+      },
     },
   });
 }

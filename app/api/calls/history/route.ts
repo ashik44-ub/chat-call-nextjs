@@ -10,17 +10,19 @@ export async function GET() {
   if (!me) return NextResponse.json({ error: "Not logged in." }, { status: 401 });
 
   const [calls, users] = await Promise.all([listCallsForUser(me._id), listUsers()]);
-  const nameOf = (id: string) => users.find((u) => u._id === id)?.name ?? "Unknown";
+  const userOf = (id: string) => users.find((u) => u._id === id);
 
   const history = calls
     .filter((c) => c.status !== "ringing" && c.status !== "accepted")
     .slice(0, 100)
     .map((c) => {
       const outgoing = c.callerId === me._id;
+      const other = userOf(outgoing ? c.calleeId : c.callerId);
       return {
         id: c._id,
         otherId: outgoing ? c.calleeId : c.callerId,
-        otherName: nameOf(outgoing ? c.calleeId : c.callerId),
+        otherName: other?.name ?? "Unknown",
+        otherPhoto: other?.photo ?? "",
         direction: outgoing ? "outgoing" : "incoming",
         type: c.type,
         status: c.status, // ended | rejected | cancelled | missed

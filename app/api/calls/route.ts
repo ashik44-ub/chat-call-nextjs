@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
-import { createCall, getUserById, isBusy, type CallType } from "@/lib/store";
+import {
+  areMatched, createCall, getUserById, isBlockedEither, isBusy, type CallType,
+} from "@/lib/store";
 import { currentUser } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
-/** Start a call: creates a "ringing" call the callee will see by polling. */
+/** Start a call with a match: creates a "ringing" call the callee polls for. */
 export async function POST(req: Request) {
   const me = await currentUser();
   if (!me) return NextResponse.json({ error: "Not logged in." }, { status: 401 });
@@ -17,7 +19,14 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Invalid contact." }, { status: 400 });
   const callee = await getUserById(calleeId);
   if (!callee)
-    return NextResponse.json({ error: "Contact not found." }, { status: 404 });
+    return NextResponse.json({ error: "Profile not found." }, { status: 404 });
+  if (await isBlockedEither(me._id, calleeId))
+    return NextResponse.json({ error: "This person is unavailable." }, { status: 403 });
+  if (!(await areMatched(me._id, calleeId)))
+    return NextResponse.json(
+      { error: "You can only call your matches." },
+      { status: 403 }
+    );
   if (await isBusy(me._id))
     return NextResponse.json({ error: "You are already in a call." }, { status: 409 });
   if (await isBusy(calleeId))
@@ -30,6 +39,6 @@ export async function POST(req: Request) {
   return NextResponse.json({
     callId: call._id,
     type: call.type,
-    callee: { id: callee._id, name: callee.name },
+    callee: { id: callee._id, name: callee.name, photo: callee.photo },
   });
 }

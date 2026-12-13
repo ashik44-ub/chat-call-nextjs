@@ -1,17 +1,60 @@
 import { MongoClient, type Db } from "mongodb";
-import { randomUUID } from "crypto";
+import { createHash, randomBytes, randomUUID } from "crypto";
 
 // ---------------------------------------------------------------------------
-// Storage layer.
+// Storage layer (MatchCall dating app).
 //
-// If MONGODB_URI is set, data lives in MongoDB (collections: users, calls, messages, typing).
-// If it is not set, everything runs in memory ("demo mode") so the app works
-// immediately for testing — but all accounts/calls are lost on restart.
+// If MONGODB_URI is set, data lives in MongoDB (collections: users, swipes,
+// blocks, resets, calls, messages, typing). If it is not set, everything runs
+// in memory ("demo mode") so the app works immediately for testing — but all
+// accounts/data are lost on restart.
 //
-// The dataset is expected to be small (a personal calling app), so queries
-// load a collection and filter in code. That keeps one code path for both
-// backends.
+// The dataset is expected to be small, so queries load a collection and
+// filter in code. That keeps one code path for both backends.
 // ---------------------------------------------------------------------------
+
+export type Gender = "male" | "female" | "other";
+export type LookingFor = "male" | "female" | "everyone";
+
+export interface UserDoc {
+  _id: string;
+  name: string;
+  email: string; // lowercase; "" for legacy mobile-only accounts
+  mobile?: string; // legacy (pre-dating version)
+  passwordHash: string;
+  gender: Gender | "";
+  age: number; // 0 = unset (legacy accounts)
+  lookingFor: LookingFor;
+  bio: string;
+  city: string;
+  interests: string[];
+  photo: string; // data URL or ""
+  createdAt: number;
+  lastSeen: number;
+}
+
+export interface SwipeDoc {
+  _id: string; // `${fromId}->${toId}`
+  fromId: string;
+  toId: string;
+  action: "like" | "pass";
+  createdAt: number;
+}
+
+export interface BlockDoc {
+  _id: string; // `${fromId}->${toId}`
+  fromId: string;
+  toId: string;
+  createdAt: number;
+}
+
+export interface ResetDoc {
+  _id: string;
+  userId: string;
+  tokenHash: string; // sha256 of the raw token sent by email
+  expiresAt: number;
+  usedAt: number | null;
+}
 
 export type CallType = "video" | "audio";
 export type CallStatus =
@@ -21,15 +64,6 @@ export type CallStatus =
   | "cancelled"
   | "missed"
   | "ended";
-
-export interface UserDoc {
-  _id: string;
-  name: string;
-  mobile: string; // canonical form, see lib/phone.ts
-  passwordHash: string;
-  createdAt: number;
-  lastSeen: number;
-}
 
 export interface CallDoc {
   _id: string;
@@ -47,13 +81,13 @@ export interface CallDoc {
   durationSec: number;
 }
 
-export type MessageKind = "text" | "image" | "voice" | "video";
+export type MessageKind = "text" | "image" | "voice" | "video" | "call" | "system";
 export interface MessageDoc {
   _id: string;
   fromId: string;
   toId: string;
   kind: MessageKind;
-  body: string; // text, or a data URL for image/voice/video
+  body: string; // text, a data URL for media, or JSON for call entries
   durationSec: number; // voice/video messages only
   mime?: string; // media MIME type (video messages)
   createdAt: number;
@@ -64,96 +98,127 @@ export interface TypingDoc { _id: string; peerId: string; updatedAt: number }
 
 export const RING_TIMEOUT_MS = 45_000;
 export const ONLINE_WINDOW_MS = 15_000;
+export const RESET_TTL_MS = 60 * 60 * 1000; // 1 hour
 
 export function isDemoMode(): boolean {
   return !process.env.MONGODB_URI;
 }
 
-// --- in-memory backend ------------------------------------------------------
-type Mem = { users: Map<string, UserDoc>; calls: Map<string, CallDoc>; messages: Map<string, MessageDoc>; typing: Map<string, TypingDoc> };
-const g = globalThis as unknown as { __callAppMem?: Mem };
+// --- backends ---------------------------------------------------------------
+type Mem = {
+  users: Map<string, UserDoc>;
+  swipes: Map<string, SwipeDoc>;
+  blocks: Map<string, BlockDoc>;
+  resets: Map<string, ResetDoc>;
+  calls: Map<string, CallDoc>;
+  messages: Map<string, MessageDoc>;
+  typing: Map<string, TypingDoc>;
+};
+const g = globalThis as unknown as { __matchCallMem?: Mem };
 function mem(): Mem {
-  if (g.__callAppMem && !g.__callAppMem.messages) {
-    g.__callAppMem.messages = new Map(); g.__callAppMem.typing = new Map();
+  if (!g.__matchCallMem) {
+    g.__matchCallMem = {
+      users: new Map(), swipes: new Map(), blocks: new Map(),
+      resets: new Map(), calls: new Map(), messages: new Map(),
+      typing: new Map(),
+    };
   }
-  if (!g.__callAppMem) g.__callAppMem = { users: new Map(), calls: new Map(), messages: new Map(), typing: new Map() };
-  return g.__callAppMem;
+  return g.__matchCallMem;
 }
 
-// --- MongoDB backend --------------------------------------------------------
-const gm = globalThis as unknown as { __callAppMongo?: Promise<Db> };
+const gm = globalThis as unknown as { __matchCallMongo?: Promise<Db> };
 function mongoDb(): Promise<Db> {
-  if (!gm.__callAppMongo) {
+  if (!gm.__matchCallMongo) {
     const client = new MongoClient(process.env.MONGODB_URI as string);
-    gm.__callAppMongo = client
+    gm.__matchCallMongo = client
       .connect()
       .then((c) => c.db(process.env.MONGODB_DB || "chatcall"));
   }
-  return gm.__callAppMongo;
+  return gm.__matchCallMongo;
 }
 
-async function allUsers(): Promise<UserDoc[]> {
-  if (isDemoMode()) return [...mem().users.values()];
+type CollName = keyof Mem;
+async function all<T extends { _id: string }>(name: CollName): Promise<T[]> {
+  if (isDemoMode()) return [...(mem()[name] as unknown as Map<string, T>).values()];
   const db = await mongoDb();
-  return (await db.collection("users").find({}).toArray()) as unknown as UserDoc[];
+  return (await db.collection(name).find({}).toArray()) as unknown as T[];
 }
-
-async function allCalls(): Promise<CallDoc[]> {
-  if (isDemoMode()) return [...mem().calls.values()];
-  const db = await mongoDb();
-  return (await db.collection("calls").find({}).toArray()) as unknown as CallDoc[];
-}
-
-async function saveUser(u: UserDoc): Promise<void> {
+async function save<T extends { _id: string }>(name: CollName, doc: T): Promise<void> {
   if (isDemoMode()) {
-    mem().users.set(u._id, u);
+    (mem()[name] as unknown as Map<string, T>).set(doc._id, doc);
     return;
   }
   const db = await mongoDb();
-  await db
-    .collection("users")
-    .replaceOne({ _id: u._id as never }, u as never, { upsert: true });
+  await db.collection(name).replaceOne({ _id: doc._id as never }, doc as never, { upsert: true });
 }
-
-async function saveCall(c: CallDoc): Promise<void> {
+async function remove(name: CollName, id: string): Promise<void> {
   if (isDemoMode()) {
-    mem().calls.set(c._id, c);
+    (mem()[name] as Map<string, unknown>).delete(id);
     return;
   }
   const db = await mongoDb();
-  await db
-    .collection("calls")
-    .replaceOne({ _id: c._id as never }, c as never, { upsert: true });
+  await db.collection(name).deleteOne({ _id: id as never });
 }
 
 // --- users ------------------------------------------------------------------
-export async function createUser(
-  name: string,
-  mobile: string,
-  passwordHash: string
-): Promise<UserDoc> {
+/** Fill defaults for legacy documents created by older versions. */
+function normalizeUser(u: UserDoc): UserDoc {
+  return {
+    ...u,
+    email: u.email ?? "",
+    gender: u.gender ?? "",
+    age: u.age ?? 0,
+    lookingFor: u.lookingFor ?? "everyone",
+    bio: u.bio ?? "",
+    city: u.city ?? "",
+    interests: Array.isArray(u.interests) ? u.interests : [],
+    photo: u.photo ?? "",
+  };
+}
+
+export async function createUser(input: {
+  name: string;
+  email: string;
+  passwordHash: string;
+  gender: Gender;
+  age: number;
+}): Promise<UserDoc> {
   const user: UserDoc = {
     _id: randomUUID(),
-    name,
-    mobile,
-    passwordHash,
+    name: input.name,
+    email: input.email,
+    passwordHash: input.passwordHash,
+    gender: input.gender,
+    age: input.age,
+    lookingFor: input.gender === "male" ? "female" : input.gender === "female" ? "male" : "everyone",
+    bio: "",
+    city: "",
+    interests: [],
+    photo: "",
     createdAt: Date.now(),
     lastSeen: Date.now(),
   };
-  await saveUser(user);
+  await save("users", user);
   return user;
 }
 
-export async function getUserByMobile(mobile: string): Promise<UserDoc | null> {
-  return (await allUsers()).find((u) => u.mobile === mobile) ?? null;
+export async function getUserByEmail(email: string): Promise<UserDoc | null> {
+  const e = email.trim().toLowerCase();
+  const u = (await all<UserDoc>("users")).find((x) => (x.email ?? "") === e && e !== "");
+  return u ? normalizeUser(u) : null;
 }
 
 export async function getUserById(id: string): Promise<UserDoc | null> {
-  return (await allUsers()).find((u) => u._id === id) ?? null;
+  const u = (await all<UserDoc>("users")).find((x) => x._id === id);
+  return u ? normalizeUser(u) : null;
 }
 
 export async function listUsers(): Promise<UserDoc[]> {
-  return allUsers();
+  return (await all<UserDoc>("users")).map(normalizeUser);
+}
+
+export async function saveUser(u: UserDoc): Promise<void> {
+  await save("users", normalizeUser(u));
 }
 
 export async function touchUser(id: string): Promise<void> {
@@ -163,13 +228,111 @@ export async function touchUser(id: string): Promise<void> {
   await saveUser(u);
 }
 
+// --- swipes / matches ---------------------------------------------------------
+export async function listSwipesFrom(userId: string): Promise<SwipeDoc[]> {
+  return (await all<SwipeDoc>("swipes")).filter((s) => s.fromId === userId);
+}
+
+export async function getSwipe(fromId: string, toId: string): Promise<SwipeDoc | null> {
+  return (await all<SwipeDoc>("swipes")).find((s) => s._id === `${fromId}->${toId}`) ?? null;
+}
+
+export async function recordSwipe(
+  fromId: string,
+  toId: string,
+  action: "like" | "pass"
+): Promise<SwipeDoc> {
+  const doc: SwipeDoc = {
+    _id: `${fromId}->${toId}`,
+    fromId,
+    toId,
+    action,
+    createdAt: Date.now(),
+  };
+  await save("swipes", doc);
+  return doc;
+}
+
+export async function hasLiked(fromId: string, toId: string): Promise<boolean> {
+  const s = await getSwipe(fromId, toId);
+  return s?.action === "like";
+}
+
+export async function areMatched(a: string, b: string): Promise<boolean> {
+  const [ab, ba] = await Promise.all([hasLiked(a, b), hasLiked(b, a)]);
+  return ab && ba;
+}
+
+/** IDs of everyone mutually matched with this user, with match time. */
+export async function listMatches(userId: string): Promise<{ userId: string; matchedAt: number }[]> {
+  const swipes = await all<SwipeDoc>("swipes");
+  const myLikes = new Map(
+    swipes.filter((s) => s.fromId === userId && s.action === "like").map((s) => [s.toId, s.createdAt])
+  );
+  const out: { userId: string; matchedAt: number }[] = [];
+  for (const s of swipes) {
+    if (s.toId === userId && s.action === "like" && myLikes.has(s.fromId)) {
+      out.push({ userId: s.fromId, matchedAt: Math.max(s.createdAt, myLikes.get(s.fromId)!) });
+    }
+  }
+  return out.sort((a, b) => b.matchedAt - a.matchedAt);
+}
+
+// --- blocks -------------------------------------------------------------------
+export async function blockUser(fromId: string, toId: string): Promise<void> {
+  await save("blocks", { _id: `${fromId}->${toId}`, fromId, toId, createdAt: Date.now() } as BlockDoc);
+}
+export async function unblockUser(fromId: string, toId: string): Promise<void> {
+  await remove("blocks", `${fromId}->${toId}`);
+}
+export async function listBlocksFrom(userId: string): Promise<BlockDoc[]> {
+  return (await all<BlockDoc>("blocks")).filter((b) => b.fromId === userId);
+}
+export async function isBlockedEither(a: string, b: string): Promise<boolean> {
+  const blocks = await all<BlockDoc>("blocks");
+  return blocks.some(
+    (x) => (x.fromId === a && x.toId === b) || (x.fromId === b && x.toId === a)
+  );
+}
+
+// --- password reset tokens ------------------------------------------------------
+function hashToken(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+/** Create a reset token; returns the raw token to email to the user. */
+export async function createResetToken(userId: string): Promise<string> {
+  const raw = randomBytes(32).toString("hex");
+  const doc: ResetDoc = {
+    _id: randomUUID(),
+    userId,
+    tokenHash: hashToken(raw),
+    expiresAt: Date.now() + RESET_TTL_MS,
+    usedAt: null,
+  };
+  await save("resets", doc);
+  return raw;
+}
+
+/** Consume a reset token. Returns the userId, or null if invalid/expired/used. */
+export async function consumeResetToken(raw: string): Promise<string | null> {
+  if (!raw) return null;
+  const h = hashToken(raw);
+  const doc = (await all<ResetDoc>("resets")).find((r) => r.tokenHash === h);
+  if (!doc || doc.usedAt || doc.expiresAt < Date.now()) return null;
+  doc.usedAt = Date.now();
+  await save("resets", doc);
+  return doc.userId;
+}
+
 // --- calls ------------------------------------------------------------------
 /** Lazily expire a ringing call that nobody answered. */
 async function expireIfNeeded(c: CallDoc): Promise<CallDoc> {
   if (c.status === "ringing" && Date.now() - c.createdAt > RING_TIMEOUT_MS) {
     c.status = "missed";
     c.endedAt = c.createdAt + RING_TIMEOUT_MS;
-    await saveCall(c);
+    await save("calls", c);
+    await createCallMessage(c);
   }
   return c;
 }
@@ -194,23 +357,23 @@ export async function createCall(
     endedAt: null,
     durationSec: 0,
   };
-  await saveCall(call);
+  await save("calls", call);
   return call;
 }
 
 export async function getCall(id: string): Promise<CallDoc | null> {
-  const c = (await allCalls()).find((x) => x._id === id);
+  const c = (await all<CallDoc>("calls")).find((x) => x._id === id);
   return c ? expireIfNeeded(c) : null;
 }
 
 export async function updateCall(c: CallDoc): Promise<CallDoc> {
-  await saveCall(c);
+  await save("calls", c);
   return c;
 }
 
 /** A ringing call addressed to this user, if any. */
 export async function findIncomingCall(userId: string): Promise<CallDoc | null> {
-  const calls = await allCalls();
+  const calls = await all<CallDoc>("calls");
   for (const c of calls) {
     if (c.calleeId === userId && c.status === "ringing") {
       const fresh = await expireIfNeeded(c);
@@ -222,7 +385,7 @@ export async function findIncomingCall(userId: string): Promise<CallDoc | null> 
 
 /** True if the user is ringing or in an accepted call right now. */
 export async function isBusy(userId: string): Promise<boolean> {
-  const calls = await allCalls();
+  const calls = await all<CallDoc>("calls");
   for (const c of calls) {
     if (c.callerId !== userId && c.calleeId !== userId) continue;
     const fresh = await expireIfNeeded(c);
@@ -232,7 +395,7 @@ export async function isBusy(userId: string): Promise<boolean> {
 }
 
 export async function listCallsForUser(userId: string): Promise<CallDoc[]> {
-  const calls = await allCalls();
+  const calls = await all<CallDoc>("calls");
   const mine: CallDoc[] = [];
   for (const c of calls) {
     if (c.callerId === userId || c.calleeId === userId) {
@@ -243,61 +406,102 @@ export async function listCallsForUser(userId: string): Promise<CallDoc[]> {
 }
 
 // --- messages -----------------------------------------------------------------
-async function allMessages(): Promise<MessageDoc[]> {
-  if (isDemoMode()) return [...mem().messages.values()];
-  const db = await mongoDb();
-  return (await db.collection("messages").find({}).toArray()) as unknown as MessageDoc[];
-}
-async function saveMessage(m: MessageDoc): Promise<void> {
-  if (isDemoMode()) { mem().messages.set(m._id, m); return; }
-  const db = await mongoDb();
-  await db.collection("messages").replaceOne({ _id: m._id as never }, m as never, { upsert: true });
-}
-export async function createMessage(fromId: string, toId: string, kind: MessageKind, body: string, durationSec = 0, mime = ""): Promise<MessageDoc> {
-  const m: MessageDoc = { _id: randomUUID(), fromId, toId, kind, body, durationSec, mime, createdAt: Date.now(), deliveredAt: null, readAt: null };
-  await saveMessage(m);
+export async function createMessage(
+  fromId: string,
+  toId: string,
+  kind: MessageKind,
+  body: string,
+  durationSec = 0,
+  mime = ""
+): Promise<MessageDoc> {
+  const m: MessageDoc = {
+    _id: randomUUID(), fromId, toId, kind, body, durationSec, mime,
+    createdAt: Date.now(), deliveredAt: null, readAt: null,
+  };
+  await save("messages", m);
   return m;
 }
+
+/**
+ * Messenger-style call history entry inside the chat thread.
+ * Inserted once when a call reaches a terminal state
+ * (ended / rejected / cancelled / missed).
+ */
+export async function createCallMessage(call: CallDoc): Promise<void> {
+  const existing = (await all<MessageDoc>("messages")).some((m) => {
+    if (m.kind !== "call") return false;
+    try { return JSON.parse(m.body)?.callId === call._id; } catch { return false; }
+  });
+  if (existing) return;
+  const body = JSON.stringify({
+    callId: call._id,
+    type: call.type,
+    status: call.status,
+    durationSec: call.durationSec,
+  });
+  const m: MessageDoc = {
+    _id: randomUUID(),
+    fromId: call.callerId,
+    toId: call.calleeId,
+    kind: "call",
+    body,
+    durationSec: call.durationSec,
+    createdAt: call.endedAt ?? Date.now(),
+    deliveredAt: Date.now(),
+    readAt: Date.now(), // history entries never count as unread
+  };
+  await save("messages", m);
+}
+
+/** "You matched 💘" entry at the top of a new match's thread. */
+export async function createMatchMessage(a: string, b: string): Promise<void> {
+  await createMessage(a, b, "system", "You matched! Say hello 💘");
+}
+
 export async function listMessagesBetween(a: string, b: string, limit = 300): Promise<MessageDoc[]> {
-  const all = await allMessages();
-  return all.filter(m => (m.fromId===a&&m.toId===b)||(m.fromId===b&&m.toId===a))
-    .sort((x,y)=>x.createdAt-y.createdAt).slice(-limit);
+  const allMsgs = await all<MessageDoc>("messages");
+  return allMsgs
+    .filter((m) => (m.fromId === a && m.toId === b) || (m.fromId === b && m.toId === a))
+    .sort((x, y) => x.createdAt - y.createdAt)
+    .slice(-limit);
 }
 export async function listMessagesForUser(userId: string): Promise<MessageDoc[]> {
-  const all = await allMessages();
-  return all.filter(m => m.fromId===userId||m.toId===userId).sort((x,y)=>x.createdAt-y.createdAt);
+  const allMsgs = await all<MessageDoc>("messages");
+  return allMsgs
+    .filter((m) => m.fromId === userId || m.toId === userId)
+    .sort((x, y) => x.createdAt - y.createdAt);
 }
 /** Mark everything sent TO me as delivered (I polled the server). */
 export async function markDelivered(userId: string): Promise<void> {
   const now = Date.now();
-  for (const m of await allMessages()) {
-    if (m.toId===userId && !m.deliveredAt) { m.deliveredAt = now; await saveMessage(m); }
+  for (const m of await all<MessageDoc>("messages")) {
+    if (m.toId === userId && !m.deliveredAt) {
+      m.deliveredAt = now;
+      await save("messages", m);
+    }
   }
 }
 /** Mark everything from peer to me as read. Returns how many changed. */
 export async function markRead(userId: string, peerId: string): Promise<number> {
-  const now = Date.now(); let n = 0;
-  for (const m of await allMessages()) {
-    if (m.toId===userId && m.fromId===peerId && !m.readAt) {
-      m.readAt = now; if (!m.deliveredAt) m.deliveredAt = now;
-      await saveMessage(m); n++;
+  const now = Date.now();
+  let n = 0;
+  for (const m of await all<MessageDoc>("messages")) {
+    if (m.toId === userId && m.fromId === peerId && !m.readAt) {
+      m.readAt = now;
+      if (!m.deliveredAt) m.deliveredAt = now;
+      await save("messages", m);
+      n++;
     }
   }
   return n;
 }
+
 // --- typing -------------------------------------------------------------------
 export async function setTyping(userId: string, peerId: string, typing: boolean): Promise<void> {
   const doc: TypingDoc = { _id: userId, peerId: typing ? peerId : "", updatedAt: Date.now() };
-  if (isDemoMode()) { mem().typing.set(userId, doc); return; }
-  const db = await mongoDb();
-  await db.collection("typing").replaceOne({ _id: userId as never }, doc as never, { upsert: true });
+  await save("typing", doc);
 }
 export async function isTyping(fromId: string, toId: string): Promise<boolean> {
-  let doc: TypingDoc | undefined;
-  if (isDemoMode()) doc = mem().typing.get(fromId);
-  else {
-    const db = await mongoDb();
-    doc = (await db.collection("typing").findOne({ _id: fromId as never })) as unknown as TypingDoc | undefined;
-  }
-  return !!doc && doc.peerId===toId && Date.now()-doc.updatedAt < 4000;
+  const doc = (await all<TypingDoc>("typing")).find((t) => t._id === fromId);
+  return !!doc && doc.peerId === toId && Date.now() - doc.updatedAt < 4000;
 }

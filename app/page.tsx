@@ -3,31 +3,43 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type CallType = "video" | "audio";
-type Tab = "chats" | "calls" | "contacts";
-interface Me { id: string; name: string; mobile: string }
-interface Contact { id: string; name: string; mobile: string; online: boolean; lastSeen?: number }
+type Tab = "discover" | "matches" | "chats" | "profile";
+type AuthMode = "login" | "register" | "forgot" | "reset";
+
+interface Me {
+  id: string; name: string; email: string;
+  gender: string; age: number; lookingFor: string;
+  bio: string; city: string; interests: string[]; photo: string;
+}
+interface Card {
+  id: string; name: string; age: number; gender: string; city: string;
+  bio: string; interests: string[]; photo: string;
+  online: boolean; lastSeen?: number;
+}
+interface Match extends Card {
+  matchedAt: number; unread: number;
+  lastMessage: { kind: string; preview: string; fromMe: boolean; createdAt: number } | null;
+}
 interface Conversation {
-  peer: Contact;
+  peer: Card;
   lastMessage: { kind: string; preview: string; fromMe: boolean; createdAt: number; read: boolean; delivered: boolean };
   unread: number;
 }
 interface Msg {
-  id: string; fromMe: boolean; kind: "text" | "image" | "voice" | "video"; body: string;
-  durationSec: number; mime?: string; createdAt: number; delivered: boolean; read: boolean;
+  id: string; fromMe: boolean;
+  kind: "text" | "image" | "voice" | "video" | "call" | "system";
+  body: string; durationSec: number; mime?: string;
+  createdAt: number; delivered: boolean; read: boolean;
 }
-interface PeerInfo extends Contact { typing: boolean }
-interface Incoming { callId: string; type: CallType; caller: { id: string; name: string } }
-interface HistoryItem {
-  id: string; otherId: string; otherName: string; direction: string; type: CallType;
-  status: string; startedAt: number; durationSec: number;
-}
+interface PeerInfo extends Card { typing: boolean }
+interface Incoming { callId: string; type: CallType; caller: { id: string; name: string; photo: string } }
 interface ActiveCall {
-  callId: string; type: CallType; peerName: string;
+  callId: string; type: CallType; peerName: string; peerPhoto: string;
   role: "caller" | "callee";
   phase: "ringing" | "connecting" | "in-call";
 }
 
-const EMOJIS = ["😀","😂","🥰","😍","😎","🤔","😢","😭","😡","👍","👎","🙏","👏","🔥","❤️","💔","🎉","😴","🤣","😊","😘","🥳","😱","🤝","💯","🌹","☕","🍔","⚽","🎂","📱","✅"];
+const EMOJIS = ["😀","😂","🥰","😍","😘","😎","🤔","😢","😭","😡","👍","👎","🙏","👏","🔥","❤️","💔","🎉","😴","🤣","😊","🥳","😱","🤝","💯","🌹","☕","🍔","⚽","🎂","📱","✅"];
 
 function iceServers(): RTCIceServer[] {
   const servers: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
@@ -55,11 +67,22 @@ async function api(path: string, init?: RequestInit) {
 function initials(name: string) {
   return name.trim().split(/\s+/).slice(0, 2).map((w) => w[0]?.toUpperCase()).join("") || "?";
 }
-const AVATAR_COLORS = ["#008069","#25d366","#128c7e","#075e54","#34b7f1","#ff8a65","#ba68c8","#f06292","#7986cb","#4db6ac"];
+const AVATAR_COLORS = ["#e0245e","#ff5c8a","#c2185b","#8e24aa","#5e35b1","#3949ab","#00897b","#f4511e","#fb8c00","#7cb342"];
 function avatarColor(name: string) {
   let h = 0;
   for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
   return AVATAR_COLORS[h % AVATAR_COLORS.length];
+}
+function Avatar({ name, photo, small, online }: { name: string; photo?: string; small?: boolean; online?: boolean }) {
+  return (
+    <div className={`avatar ${small ? "small" : ""}`} style={{ background: avatarColor(name) }}>
+      {photo ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={photo} alt={name} className="avatar-img" />
+      ) : initials(name)}
+      {online && <span className="dot" />}
+    </div>
+  );
 }
 function fmtDuration(sec: number) {
   const m = Math.floor(sec / 60), s = sec % 60;
@@ -97,8 +120,37 @@ function Ticks({ delivered, read }: { delivered: boolean; read: boolean }) {
   return <span className="ticks">✓</span>;
 }
 
-/** Compress an image file to a JPEG data URL (max 1280px, target < ~900KB). */
-async function compressImage(file: File): Promise<string> {
+/** Messenger-style label for a call-history entry inside the chat thread. */
+function callEntryLabel(m: Msg): { text: string; missed: boolean } {
+  try {
+    const c = JSON.parse(m.body) as { type: CallType; status: string; durationSec: number };
+    const icon = c.type === "video" ? "🎥" : "📞";
+    const label = c.type === "video" ? "Video call" : "Audio call";
+    switch (c.status) {
+      case "ended":
+        return { text: `${icon} ${label} · ${fmtDuration(c.durationSec || 0)}`, missed: false };
+      case "missed":
+        return m.fromMe
+          ? { text: `${icon} ${label} · No answer`, missed: false }
+          : { text: `${icon} Missed ${c.type} call`, missed: true };
+      case "rejected":
+        return m.fromMe
+          ? { text: `${icon} ${label} · Declined`, missed: false }
+          : { text: `${icon} You declined the ${c.type} call`, missed: false };
+      case "cancelled":
+        return m.fromMe
+          ? { text: `${icon} You cancelled the ${c.type} call`, missed: false }
+          : { text: `${icon} Cancelled ${c.type} call`, missed: true };
+      default:
+        return { text: `${icon} ${label}`, missed: false };
+    }
+  } catch {
+    return { text: "📞 Call", missed: false };
+  }
+}
+
+/** Compress an image file to a JPEG data URL. */
+async function compressImage(file: File, maxDim = 1280, targetLen = 1_200_000): Promise<string> {
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -108,9 +160,8 @@ async function compressImage(file: File): Promise<string> {
       i.src = url;
     });
     let { width, height } = img;
-    const max = 1280;
-    if (width > max || height > max) {
-      const scale = max / Math.max(width, height);
+    if (width > maxDim || height > maxDim) {
+      const scale = maxDim / Math.max(width, height);
       width = Math.round(width * scale);
       height = Math.round(height * scale);
     }
@@ -121,7 +172,7 @@ async function compressImage(file: File): Promise<string> {
     ctx.drawImage(img, 0, 0, width, height);
     let quality = 0.82;
     let out = canvas.toDataURL("image/jpeg", quality);
-    while (out.length > 1_200_000 && quality > 0.35) {
+    while (out.length > targetLen && quality > 0.35) {
       quality -= 0.15;
       out = canvas.toDataURL("image/jpeg", quality);
     }
@@ -142,7 +193,6 @@ function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
-/** Read a video file's duration in seconds (0 if it cannot be read). */
 function videoDuration(file: File): Promise<number> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
@@ -161,16 +211,22 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
   const [me, setMe] = useState<Me | null>(null);
   const [demoMode, setDemoMode] = useState(false);
-  const [authMode, setAuthMode] = useState<"login" | "register">("login");
-  const [form, setForm] = useState({ name: "", mobile: "", password: "" });
+  const [authMode, setAuthMode] = useState<AuthMode>("login");
+  const [form, setForm] = useState({ name: "", email: "", password: "", gender: "", age: "" });
+  const [resetToken, setResetToken] = useState("");
   const [authError, setAuthError] = useState("");
+  const [authNote, setAuthNote] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
 
-  const [tab, setTab] = useState<Tab>("chats");
-  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [tab, setTab] = useState<Tab>("discover");
+  const [cards, setCards] = useState<Card[]>([]);
+  const [cardsLoading, setCardsLoading] = useState(false);
+  const [swiping, setSwiping] = useState(false);
+  const [matchModal, setMatchModal] = useState<Card | null>(null);
+  const [matches, setMatches] = useState<Match[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [query, setQuery] = useState("");
-  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [blocked, setBlocked] = useState<Card[]>([]);
   const [incoming, setIncoming] = useState<Incoming | null>(null);
   const [call, setCall] = useState<ActiveCall | null>(null);
   const [muted, setMuted] = useState(false);
@@ -178,6 +234,14 @@ export default function Home() {
   const [sharing, setSharing] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [toast, setToast] = useState("");
+
+  // profile form
+  const [profile, setProfile] = useState({
+    name: "", age: "", gender: "", lookingFor: "everyone",
+    bio: "", city: "", interests: "", photo: "",
+  });
+  const [profileBusy, setProfileBusy] = useState(false);
+  const profilePhotoRef = useRef<HTMLInputElement | null>(null);
 
   // chat state
   const [openPeer, setOpenPeer] = useState<PeerInfo | null>(null);
@@ -222,18 +286,45 @@ export default function Home() {
   useEffect(() => { callRef.current = call; }, [call]);
   useEffect(() => { openPeerRef.current = openPeer; }, [openPeer]);
 
-  // ---- session -------------------------------------------------------------
-  useEffect(() => {
-    api("/api/auth/me")
-      .then((d) => { setMe(d.user); setDemoMode(d.demoMode); })
-      .catch(() => {})
-      .finally(() => setLoading(false));
+  const syncProfileForm = useCallback((u: Me) => {
+    setProfile({
+      name: u.name, age: u.age ? String(u.age) : "", gender: u.gender,
+      lookingFor: u.lookingFor || "everyone", bio: u.bio, city: u.city,
+      interests: (u.interests || []).join(", "), photo: u.photo,
+    });
   }, []);
 
-  const loadContacts = useCallback(async (q = "") => {
+  // ---- session -------------------------------------------------------------
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const reset = params.get("reset");
+    if (reset) {
+      setResetToken(reset);
+      setAuthMode("reset");
+    }
+    api("/api/auth/me")
+      .then((d) => {
+        setMe(d.user);
+        setDemoMode(d.demoMode);
+        if (d.user) syncProfileForm(d.user);
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [syncProfileForm]);
+
+  const loadCards = useCallback(async () => {
+    setCardsLoading(true);
     try {
-      const d = await api(`/api/users?q=${encodeURIComponent(q)}`);
-      setContacts(d.users);
+      const d = await api("/api/discover");
+      setCards(d.cards);
+    } catch { /* ignore */ } finally {
+      setCardsLoading(false);
+    }
+  }, []);
+  const loadMatches = useCallback(async () => {
+    try {
+      const d = await api("/api/matches");
+      setMatches(d.matches);
     } catch { /* ignore */ }
   }, []);
   const loadConversations = useCallback(async () => {
@@ -242,19 +333,19 @@ export default function Home() {
       setConversations(d.conversations);
     } catch { /* ignore */ }
   }, []);
-  const loadHistory = useCallback(async () => {
+  const loadBlocked = useCallback(async () => {
     try {
-      const d = await api("/api/calls/history");
-      setHistory(d.history);
+      const d = await api("/api/block");
+      setBlocked(d.blocked);
     } catch { /* ignore */ }
   }, []);
 
-  // ---- idle polling: incoming calls, chats, contacts, presence --------------
+  // ---- idle polling: incoming calls, matches, chats, presence ----------------
   useEffect(() => {
     if (!me) return;
-    loadContacts(query);
+    loadCards();
+    loadMatches();
     loadConversations();
-    loadHistory();
     const incomingTimer = setInterval(async () => {
       if (callRef.current) return;
       try {
@@ -267,14 +358,115 @@ export default function Home() {
         api("/api/presence", { method: "POST" }).catch(() => {});
       } else {
         loadConversations();
-        loadContacts(query);
+        loadMatches();
       }
     }, 4000);
     return () => { clearInterval(incomingTimer); clearInterval(listTimer); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [me, query]);
+  }, [me, loadCards, loadMatches, loadConversations]);
 
-  useEffect(() => { if (tab === "calls" && me) loadHistory(); }, [tab, me, loadHistory]);
+  useEffect(() => {
+    if (!me) return;
+    if (tab === "discover") loadCards();
+    if (tab === "matches") loadMatches();
+    if (tab === "profile") loadBlocked();
+  }, [tab, me, loadCards, loadMatches, loadBlocked]);
+
+  // ---- discover / swipe -------------------------------------------------------
+  async function swipe(action: "like" | "pass") {
+    const card = cards[0];
+    if (!card || swiping) return;
+    setSwiping(true);
+    setCards((prev) => prev.slice(1));
+    try {
+      const d = await api("/api/swipe", {
+        method: "POST",
+        body: JSON.stringify({ toId: card.id, action }),
+      });
+      if (d.matched && d.match) {
+        setMatchModal(d.match);
+        loadMatches();
+        loadConversations();
+      }
+    } catch (e) {
+      showToast((e as Error).message);
+    } finally {
+      setSwiping(false);
+    }
+  }
+
+  // ---- profile ----------------------------------------------------------------
+  async function onPickProfilePhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const dataUrl = await compressImage(file, 800, 450_000);
+      setProfile((p) => ({ ...p, photo: dataUrl }));
+    } catch {
+      showToast("Could not read that photo.");
+    }
+  }
+
+  async function saveProfile(e: React.FormEvent) {
+    e.preventDefault();
+    setProfileBusy(true);
+    try {
+      const d = await api("/api/profile", {
+        method: "PUT",
+        body: JSON.stringify({
+          name: profile.name,
+          age: Number(profile.age) || 0,
+          gender: profile.gender,
+          lookingFor: profile.lookingFor,
+          bio: profile.bio,
+          city: profile.city,
+          interests: profile.interests.split(",").map((s) => s.trim()).filter(Boolean),
+          photo: profile.photo,
+        }),
+      });
+      setMe(d.user);
+      syncProfileForm(d.user);
+      showToast("Profile saved 💘");
+      loadCards();
+    } catch (err) {
+      showToast((err as Error).message);
+    } finally {
+      setProfileBusy(false);
+    }
+  }
+
+  async function blockPeer(peer: { id: string; name: string }) {
+    if (!window.confirm(`Block ${peer.name}? They will disappear from your matches and chats, and cannot message or call you.`)) return;
+    try {
+      await api("/api/block", {
+        method: "POST",
+        body: JSON.stringify({ userId: peer.id, action: "block" }),
+      });
+      showToast(`${peer.name} blocked.`);
+      setOpenPeer(null);
+      setMessages([]);
+      loadMatches();
+      loadConversations();
+      loadCards();
+      loadBlocked();
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  async function unblockPeer(peer: { id: string; name: string }) {
+    try {
+      await api("/api/block", {
+        method: "POST",
+        body: JSON.stringify({ userId: peer.id, action: "unblock" }),
+      });
+      showToast(`${peer.name} unblocked.`);
+      loadBlocked();
+      loadMatches();
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
 
   // ---- chat polling ------------------------------------------------------------
   const loadMessages = useCallback(async (peerId: string) => {
@@ -285,9 +477,9 @@ export default function Home() {
     const hasUnread = (d.messages as Msg[]).some((m) => !m.fromMe && !m.read);
     if (hasUnread) {
       api("/api/messages/read", { method: "POST", body: JSON.stringify({ peerId }) })
-        .then(() => loadConversations()).catch(() => {});
+        .then(() => { loadConversations(); loadMatches(); }).catch(() => {});
     }
-  }, [loadConversations]);
+  }, [loadConversations, loadMatches]);
 
   useEffect(() => {
     if (!openPeer) return;
@@ -306,7 +498,7 @@ export default function Home() {
     }
   }, [messages]);
 
-  function openChat(peer: Contact) {
+  function openChat(peer: Card) {
     setMessages([]);
     lastMsgCountRef.current = 0;
     setDraft("");
@@ -320,6 +512,7 @@ export default function Home() {
     setOpenPeer(null);
     setMessages([]);
     loadConversations();
+    loadMatches();
   }
 
   function onDraftChange(v: string) {
@@ -586,7 +779,10 @@ export default function Home() {
     setMuted(false); setCamOff(false); setSharing(false); setElapsed(0);
     setCall(null);
     setIncoming(null);
-    loadHistory();
+    // refresh lists so the call-history entry shows in the thread / chat list
+    loadConversations();
+    loadMatches();
+    if (openPeerRef.current) loadMessages(openPeerRef.current.id).catch(() => {});
   }
 
   function attachLocal(stream: MediaStream) {
@@ -600,7 +796,7 @@ export default function Home() {
   }
 
   // ---- call actions ----------------------------------------------------------
-  async function startCall(contact: { id: string; name: string }, type: CallType) {
+  async function startCall(contact: { id: string; name: string; photo?: string }, type: CallType) {
     if (call) return;
     let stream: MediaStream;
     try {
@@ -614,7 +810,7 @@ export default function Home() {
         method: "POST",
         body: JSON.stringify({ calleeId: contact.id, type }),
       });
-      setCall({ callId: d.callId, type, peerName: contact.name, role: "caller", phase: "ringing" });
+      setCall({ callId: d.callId, type, peerName: contact.name, peerPhoto: contact.photo ?? "", role: "caller", phase: "ringing" });
       attachLocal(stream);
       const pc = setupPeer(d.callId, stream);
       const offer = await pc.createOffer();
@@ -639,7 +835,7 @@ export default function Home() {
       showToast((e as Error).message);
       return;
     }
-    setCall({ callId: inc.callId, type: inc.type, peerName: inc.caller.name, role: "callee", phase: "connecting" });
+    setCall({ callId: inc.callId, type: inc.type, peerName: inc.caller.name, peerPhoto: inc.caller.photo, role: "callee", phase: "connecting" });
     attachLocal(stream);
     setupPeer(inc.callId, stream);
     await signal(inc.callId, { kind: "accept" });
@@ -651,7 +847,7 @@ export default function Home() {
     const inc = incoming;
     setIncoming(null);
     await signal(inc.callId, { kind: "reject" });
-    loadHistory();
+    loadConversations();
   }
 
   async function endCall() {
@@ -713,13 +909,40 @@ export default function Home() {
     e.preventDefault();
     setAuthBusy(true);
     setAuthError("");
+    setAuthNote("");
     try {
+      if (authMode === "forgot") {
+        const d = await api("/api/auth/forgot", {
+          method: "POST",
+          body: JSON.stringify({ email: form.email }),
+        });
+        setAuthNote(d.message);
+        return;
+      }
+      if (authMode === "reset") {
+        await api("/api/auth/reset", {
+          method: "POST",
+          body: JSON.stringify({ token: resetToken, password: form.password }),
+        });
+        window.history.replaceState({}, "", window.location.pathname);
+        setResetToken("");
+        setAuthMode("login");
+        setAuthNote("Password changed. Now log in with your new password.");
+        setForm((f) => ({ ...f, password: "" }));
+        return;
+      }
       const d = await api(`/api/auth/${authMode}`, {
         method: "POST",
-        body: JSON.stringify(form),
+        body: JSON.stringify(
+          authMode === "register"
+            ? { name: form.name, email: form.email, password: form.password, gender: form.gender, age: Number(form.age) || 0 }
+            : { email: form.email, password: form.password }
+        ),
       });
       setMe(d.user);
       setDemoMode(d.demoMode);
+      syncProfileForm(d.user);
+      setTab("discover");
     } catch (err) {
       setAuthError((err as Error).message);
     } finally {
@@ -731,11 +954,12 @@ export default function Home() {
     if (call) await endCall();
     await api("/api/auth/logout", { method: "POST" }).catch(() => {});
     setMe(null);
-    setContacts([]);
+    setCards([]);
+    setMatches([]);
     setConversations([]);
-    setHistory([]);
     setIncoming(null);
     setOpenPeer(null);
+    setAuthMode("login");
   }
 
   // ---- render ----------------------------------------------------------------
@@ -751,31 +975,83 @@ export default function Home() {
         )}
         <div className="auth-wrap">
           <form className="auth-card" onSubmit={submitAuth}>
-            <div className="logo">💬 Chat<span>Call</span></div>
-            <p className="tagline">Chat, voice notes &amp; video calls in your browser</p>
-            <div className="auth-tabs">
-              <button type="button" className={authMode === "login" ? "active" : ""} onClick={() => setAuthMode("login")}>Log in</button>
-              <button type="button" className={authMode === "register" ? "active" : ""} onClick={() => setAuthMode("register")}>Create account</button>
-            </div>
+            <div className="logo">💘 Match<span>Call</span></div>
+            <p className="tagline">Meet, match, chat &amp; video call</p>
+
+            {(authMode === "login" || authMode === "register") && (
+              <div className="auth-tabs">
+                <button type="button" className={authMode === "login" ? "active" : ""} onClick={() => { setAuthMode("login"); setAuthError(""); setAuthNote(""); }}>Log in</button>
+                <button type="button" className={authMode === "register" ? "active" : ""} onClick={() => { setAuthMode("register"); setAuthError(""); setAuthNote(""); }}>Create account</button>
+              </div>
+            )}
+            {authMode === "forgot" && <p className="auth-heading">Forgot your password?</p>}
+            {authMode === "reset" && <p className="auth-heading">Choose a new password</p>}
+
             {authError && <div className="error">{authError}</div>}
+            {authNote && <div className="success">{authNote}</div>}
+
             {authMode === "register" && (
               <div className="field">
                 <label>Your name</label>
                 <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Ashikur" autoComplete="name" />
               </div>
             )}
-            <div className="field">
-              <label>Mobile number</label>
-              <input type="tel" inputMode="tel" value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value })} placeholder="01XXXXXXXXX" autoComplete="tel" />
-            </div>
-            <div className="field">
-              <label>Password</label>
-              <input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="At least 6 characters" autoComplete={authMode === "register" ? "new-password" : "current-password"} />
-            </div>
+            {authMode !== "reset" && (
+              <div className="field">
+                <label>Email</label>
+                <input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="you@example.com" autoComplete="email" />
+              </div>
+            )}
+            {authMode === "register" && (
+              <>
+                <div className="field">
+                  <label>I am</label>
+                  <div className="segmented">
+                    {([["male", "♂ Male"], ["female", "♀ Female"], ["other", "Other"]] as const).map(([v, label]) => (
+                      <button key={v} type="button" className={form.gender === v ? "active" : ""}
+                        onClick={() => setForm({ ...form, gender: v })}>{label}</button>
+                    ))}
+                  </div>
+                </div>
+                <div className="field">
+                  <label>Age (18+)</label>
+                  <input type="number" min={18} max={99} inputMode="numeric" value={form.age}
+                    onChange={(e) => setForm({ ...form, age: e.target.value })} placeholder="e.g. 25" />
+                </div>
+              </>
+            )}
+            {authMode !== "forgot" && (
+              <div className="field">
+                <label>{authMode === "reset" ? "New password" : "Password"}</label>
+                <input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="At least 6 characters" autoComplete={authMode === "login" ? "current-password" : "new-password"} />
+              </div>
+            )}
+
             <button className="primary-btn" disabled={authBusy}>
-              {authBusy ? "Please wait…" : authMode === "login" ? "Log in" : "Create account"}
+              {authBusy ? "Please wait…"
+                : authMode === "login" ? "Log in"
+                : authMode === "register" ? "Create account"
+                : authMode === "forgot" ? "Send reset link"
+                : "Set new password"}
             </button>
-            <p className="auth-note">Log in with your mobile number and password. No OTP code is sent.</p>
+
+            {authMode === "login" && (
+              <p className="auth-note">
+                <button type="button" className="link-btn" onClick={() => { setAuthMode("forgot"); setAuthError(""); setAuthNote(""); }}>
+                  Forgot password?
+                </button>
+              </p>
+            )}
+            {(authMode === "forgot" || authMode === "reset") && (
+              <p className="auth-note">
+                <button type="button" className="link-btn" onClick={() => { setAuthMode("login"); setAuthError(""); setAuthNote(""); }}>
+                  ← Back to log in
+                </button>
+              </p>
+            )}
+            {authMode === "register" && (
+              <p className="auth-note">By creating an account you confirm you are 18 or older.</p>
+            )}
           </form>
         </div>
         {toast && <div className="toast">{toast}</div>}
@@ -791,8 +1067,10 @@ export default function Home() {
   const totalUnread = conversations.reduce((n, c) => n + c.unread, 0);
   const q = query.trim().toLowerCase();
   const shownChats = conversations.filter(
-    (c) => !q || c.peer.name.toLowerCase().includes(q) || c.peer.mobile.includes(q.replace(/[\s\-()]/g, ""))
+    (c) => !q || c.peer.name.toLowerCase().includes(q)
   );
+  const profileIncomplete = !me.photo && !me.bio;
+  const topCard = cards[0];
 
   // group messages with date separators
   const msgRows: React.ReactNode[] = [];
@@ -802,6 +1080,23 @@ export default function Home() {
     if (day !== lastDay) {
       lastDay = day;
       msgRows.push(<div className="day-sep" key={`d-${m.id}`}><span>{day}</span></div>);
+    }
+    if (m.kind === "system") {
+      msgRows.push(
+        <div className="system-entry" key={m.id}><span>{m.body}</span></div>
+      );
+      continue;
+    }
+    if (m.kind === "call") {
+      const entry = callEntryLabel(m);
+      msgRows.push(
+        <div className="call-entry" key={m.id}>
+          <span className={entry.missed ? "missed" : ""}>
+            {entry.text} · {fmtTime(m.createdAt)}
+          </span>
+        </div>
+      );
+      continue;
     }
     msgRows.push(
       <div className={`bubble-row ${m.fromMe ? "mine" : "theirs"}`} key={m.id}>
@@ -837,125 +1132,244 @@ export default function Home() {
       {!openPeer && (
         <>
           <header className="topbar">
-            <div className="brand">Chat<span>Call</span></div>
-            <div className="me">
-              <span className="me-name">{me.name} · {me.mobile}</span>
-              <button className="logout-btn" onClick={logout}>Log out</button>
-            </div>
+            <div className="brand">💘 Match<span>Call</span></div>
+            <button className="me-chip" onClick={() => setTab("profile")}>
+              <Avatar name={me.name} photo={me.photo} small />
+              <span className="me-name">{me.name}</span>
+            </button>
           </header>
           {demoMode && (
             <div className="demo-banner">
-              Demo mode: no database connected — accounts, messages &amp; history are lost when the server restarts.
+              Demo mode: no database connected — accounts, matches &amp; messages are lost when the server restarts.
             </div>
           )}
-          <div className="search">
-            <input placeholder="Search name or mobile number…" value={query} onChange={(e) => setQuery(e.target.value)} />
-          </div>
+          {profileIncomplete && tab !== "profile" && (
+            <button className="complete-banner" onClick={() => setTab("profile")}>
+              📸 Add a photo &amp; bio to your profile to get more matches →
+            </button>
+          )}
 
-          {tab === "chats" && (
-            <div className="list">
-              {shownChats.length === 0 ? (
+          {tab === "discover" && (
+            <div className="discover-wrap">
+              {cardsLoading && !topCard ? (
+                <div className="empty">Finding people near you…</div>
+              ) : !topCard ? (
                 <div className="empty">
-                  No chats yet.<br />
-                  Go to <b>Contacts</b>, tap a person and say hello — or ask a friend
-                  to open this site and create an account with their mobile number.
+                  No more profiles right now 💭<br />
+                  Check back later, or widen your preference in <b>Profile</b> —
+                  new people join all the time.
+                  <br />
+                  <button className="refresh-btn" onClick={loadCards}>↻ Refresh</button>
                 </div>
-              ) : shownChats.map((c) => (
-                <button className="row chat-row" key={c.peer.id} onClick={() => openChat(c.peer)}>
-                  <div className="avatar" style={{ background: avatarColor(c.peer.name) }}>
-                    {initials(c.peer.name)}
-                    {c.peer.online && <span className="dot" />}
-                  </div>
-                  <div className="row-main">
-                    <div className="row-top">
-                      <span className="row-name">{c.peer.name}</span>
-                      <span className={`row-time ${c.unread ? "unread-time" : ""}`}>{fmtListTime(c.lastMessage.createdAt)}</span>
+              ) : (
+                <>
+                  <div className="profile-card" key={topCard.id}>
+                    <div className="card-photo" style={{ background: avatarColor(topCard.name) }}>
+                      {topCard.photo ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={topCard.photo} alt={topCard.name} />
+                      ) : (
+                        <span className="card-initials">{initials(topCard.name)}</span>
+                      )}
+                      {topCard.online && <span className="online-pill">● Online</span>}
+                      <div className="card-gradient" />
+                      <div className="card-info">
+                        <h2>{topCard.name}{topCard.age ? `, ${topCard.age}` : ""}</h2>
+                        {topCard.city && <p className="card-city">📍 {topCard.city}</p>}
+                        {topCard.bio && <p className="card-bio">{topCard.bio}</p>}
+                        {topCard.interests.length > 0 && (
+                          <div className="chips">
+                            {topCard.interests.map((i) => <span className="chip" key={i}>{i}</span>)}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                    <div className="row-top">
-                      <span className={`row-sub ${c.unread ? "unread-sub" : ""}`}>
-                        {c.lastMessage.fromMe && <Ticks delivered={c.lastMessage.delivered} read={c.lastMessage.read} />}{" "}
-                        {c.lastMessage.preview}
-                      </span>
-                      {c.unread > 0 && <span className="unread-badge">{c.unread}</span>}
-                    </div>
                   </div>
-                </button>
-              ))}
+                  <div className="swipe-btns">
+                    <button className="swipe-btn pass" aria-label="Pass" disabled={swiping} onClick={() => swipe("pass")}>✕</button>
+                    <button className="swipe-btn like" aria-label="Like" disabled={swiping} onClick={() => swipe("like")}>❤️</button>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
-          {tab === "contacts" && (
+          {tab === "matches" && (
             <div className="list">
-              {contacts.length === 0 ? (
+              {matches.length === 0 ? (
                 <div className="empty">
-                  No contacts yet.<br />
-                  Ask a friend to open this site and create an account — they will appear here.
+                  No matches yet 💔<br />
+                  Go to <b>Discover</b> and like people — when they like you back,
+                  you match and can chat &amp; call.
                 </div>
-              ) : contacts.map((c) => (
-                <div className="row" key={c.id}>
-                  <button className="row-main-btn" onClick={() => openChat(c)}>
-                    <div className="avatar" style={{ background: avatarColor(c.name) }}>
-                      {initials(c.name)}
-                      {c.online && <span className="dot" />}
-                    </div>
+              ) : matches.map((m) => (
+                <div className="row" key={m.id}>
+                  <button className="row-main-btn" onClick={() => openChat(m)}>
+                    <Avatar name={m.name} photo={m.photo} online={m.online} />
                     <div className="row-main">
-                      <div className="row-name">{c.name}</div>
-                      <div className="row-sub">
-                        {c.online ? <span className="on">online</span> : fmtLastSeen(c.lastSeen)} · {c.mobile}
+                      <div className="row-top">
+                        <span className="row-name">{m.name}{m.age ? `, ${m.age}` : ""}</span>
+                        {m.lastMessage && (
+                          <span className={`row-time ${m.unread ? "unread-time" : ""}`}>{fmtListTime(m.lastMessage.createdAt)}</span>
+                        )}
+                      </div>
+                      <div className="row-top">
+                        <span className={`row-sub ${m.unread ? "unread-sub" : ""}`}>
+                          {m.lastMessage
+                            ? `${m.lastMessage.fromMe ? "You: " : ""}${m.lastMessage.preview}`
+                            : `💘 Matched ${fmtDayLabel(m.matchedAt).toLowerCase()} — say hello!`}
+                        </span>
+                        {m.unread > 0 && <span className="unread-badge">{m.unread}</span>}
                       </div>
                     </div>
                   </button>
                   <div className="call-btns">
-                    <button className="icon-btn" title="Audio call" aria-label={`Audio call ${c.name}`} onClick={() => startCall(c, "audio")}>📞</button>
-                    <button className="icon-btn" title="Video call" aria-label={`Video call ${c.name}`} onClick={() => startCall(c, "video")}>🎥</button>
+                    <button className="icon-btn" title="Audio call" aria-label={`Audio call ${m.name}`} onClick={() => startCall(m, "audio")}>📞</button>
+                    <button className="icon-btn" title="Video call" aria-label={`Video call ${m.name}`} onClick={() => startCall(m, "video")}>🎥</button>
                   </div>
                 </div>
               ))}
             </div>
           )}
 
-          {tab === "calls" && (
-            <div className="list">
-              {history.length === 0 ? (
-                <div className="empty">No calls yet. Your call history will appear here.</div>
-              ) : history.map((h) => (
-                <div className="row" key={h.id}>
-                  <div className="avatar" style={{ background: avatarColor(h.otherName) }}>{initials(h.otherName)}</div>
-                  <div className="row-main">
-                    <div className="row-name">{h.otherName}</div>
-                    <div className="row-sub">
-                      {h.direction === "outgoing" ? "↗ Outgoing" : "↙ Incoming"} · {h.type === "video" ? "🎥 Video" : "📞 Audio"} · {fmtDayLabel(h.startedAt)}, {fmtTime(h.startedAt)}
+          {tab === "chats" && (
+            <>
+              <div className="search">
+                <input placeholder="Search matches…" value={query} onChange={(e) => setQuery(e.target.value)} />
+              </div>
+              <div className="list">
+                {shownChats.length === 0 ? (
+                  <div className="empty">
+                    No chats yet.<br />
+                    Match with someone in <b>Discover</b>, then start chatting here.
+                  </div>
+                ) : shownChats.map((c) => (
+                  <button className="row chat-row" key={c.peer.id} onClick={() => openChat(c.peer)}>
+                    <Avatar name={c.peer.name} photo={c.peer.photo} online={c.peer.online} />
+                    <div className="row-main">
+                      <div className="row-top">
+                        <span className="row-name">{c.peer.name}</span>
+                        <span className={`row-time ${c.unread ? "unread-time" : ""}`}>{fmtListTime(c.lastMessage.createdAt)}</span>
+                      </div>
+                      <div className="row-top">
+                        <span className={`row-sub ${c.unread ? "unread-sub" : ""}`}>
+                          {c.lastMessage.fromMe && c.lastMessage.kind !== "call" && c.lastMessage.kind !== "system" && (
+                            <Ticks delivered={c.lastMessage.delivered} read={c.lastMessage.read} />
+                          )}{" "}
+                          {c.lastMessage.preview}
+                        </span>
+                        {c.unread > 0 && <span className="unread-badge">{c.unread}</span>}
+                      </div>
                     </div>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          {tab === "profile" && (
+            <div className="list profile-scroll">
+              <form className="profile-form" onSubmit={saveProfile}>
+                <div className="profile-photo-row">
+                  <div className="profile-photo" style={{ background: avatarColor(profile.name || me.name) }}>
+                    {profile.photo ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={profile.photo} alt="Your profile" />
+                    ) : (
+                      <span>{initials(profile.name || me.name)}</span>
+                    )}
                   </div>
-                  <div className={`hist-status ${h.status}`}>
-                    {h.status === "ended" ? fmtDuration(h.durationSec)
-                      : h.status === "missed" ? "Missed"
-                      : h.status === "rejected" ? "Declined"
-                      : "Cancelled"}
-                  </div>
-                  <div className="call-btns">
-                    <button className="icon-btn" title="Call back" aria-label={`Call ${h.otherName}`}
-                      onClick={() => startCall({ id: h.otherId, name: h.otherName }, h.type)}>
-                      {h.type === "video" ? "🎥" : "📞"}
+                  <div>
+                    <button type="button" className="refresh-btn" onClick={() => profilePhotoRef.current?.click()}>
+                      📸 {profile.photo ? "Change photo" : "Add photo"}
                     </button>
+                    <input ref={profilePhotoRef} type="file" accept="image/*" hidden onChange={onPickProfilePhoto} />
+                    <p className="profile-email">{me.email}</p>
                   </div>
                 </div>
-              ))}
+
+                <div className="field">
+                  <label>Name</label>
+                  <input value={profile.name} onChange={(e) => setProfile({ ...profile, name: e.target.value })} />
+                </div>
+                <div className="field-row">
+                  <div className="field">
+                    <label>Age</label>
+                    <input type="number" min={18} max={99} inputMode="numeric" value={profile.age}
+                      onChange={(e) => setProfile({ ...profile, age: e.target.value })} />
+                  </div>
+                  <div className="field">
+                    <label>City</label>
+                    <input value={profile.city} onChange={(e) => setProfile({ ...profile, city: e.target.value })} placeholder="e.g. Dhaka" />
+                  </div>
+                </div>
+                <div className="field">
+                  <label>I am</label>
+                  <div className="segmented">
+                    {([["male", "♂ Male"], ["female", "♀ Female"], ["other", "Other"]] as const).map(([v, label]) => (
+                      <button key={v} type="button" className={profile.gender === v ? "active" : ""}
+                        onClick={() => setProfile({ ...profile, gender: v })}>{label}</button>
+                    ))}
+                  </div>
+                </div>
+                <div className="field">
+                  <label>Show me</label>
+                  <div className="segmented">
+                    {([["female", "♀ Women"], ["male", "♂ Men"], ["everyone", "Everyone"]] as const).map(([v, label]) => (
+                      <button key={v} type="button" className={profile.lookingFor === v ? "active" : ""}
+                        onClick={() => setProfile({ ...profile, lookingFor: v })}>{label}</button>
+                    ))}
+                  </div>
+                </div>
+                <div className="field">
+                  <label>Bio</label>
+                  <textarea rows={3} maxLength={500} value={profile.bio}
+                    onChange={(e) => setProfile({ ...profile, bio: e.target.value })}
+                    placeholder="Tell people a little about yourself…" />
+                </div>
+                <div className="field">
+                  <label>Interests (comma separated)</label>
+                  <input value={profile.interests} onChange={(e) => setProfile({ ...profile, interests: e.target.value })}
+                    placeholder="Music, Travel, Football, Movies" />
+                </div>
+                <button className="primary-btn" disabled={profileBusy}>
+                  {profileBusy ? "Saving…" : "Save profile"}
+                </button>
+              </form>
+
+              {blocked.length > 0 && (
+                <div className="blocked-box">
+                  <h3>Blocked people</h3>
+                  {blocked.map((b) => (
+                    <div className="row" key={b.id}>
+                      <Avatar name={b.name} photo={b.photo} small />
+                      <div className="row-main"><div className="row-name">{b.name}</div></div>
+                      <button className="refresh-btn" onClick={() => unblockPeer(b)}>Unblock</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <button className="logout-wide" onClick={logout}>Log out</button>
             </div>
           )}
 
           <nav className="tabbar">
+            <button className={tab === "discover" ? "active" : ""} onClick={() => setTab("discover")}>
+              <span className="tab-icon">🔥</span>
+              Discover
+            </button>
+            <button className={tab === "matches" ? "active" : ""} onClick={() => setTab("matches")}>
+              <span className="tab-icon">💘</span>
+              Matches
+            </button>
             <button className={tab === "chats" ? "active" : ""} onClick={() => setTab("chats")}>
               <span className="tab-icon">💬{totalUnread > 0 && <span className="tab-badge">{totalUnread}</span>}</span>
               Chats
             </button>
-            <button className={tab === "calls" ? "active" : ""} onClick={() => setTab("calls")}>
-              <span className="tab-icon">📞</span>
-              Calls
-            </button>
-            <button className={tab === "contacts" ? "active" : ""} onClick={() => setTab("contacts")}>
-              <span className="tab-icon">👥</span>
-              Contacts
+            <button className={tab === "profile" ? "active" : ""} onClick={() => setTab("profile")}>
+              <span className="tab-icon">👤</span>
+              Profile
             </button>
           </nav>
         </>
@@ -965,12 +1379,9 @@ export default function Home() {
         <div className="chat-screen">
           <header className="chat-header">
             <button className="back-btn" aria-label="Back" onClick={closeChat}>←</button>
-            <div className="avatar small" style={{ background: avatarColor(openPeer.name) }}>
-              {initials(openPeer.name)}
-              {openPeer.online && <span className="dot" />}
-            </div>
+            <Avatar name={openPeer.name} photo={openPeer.photo} small online={openPeer.online} />
             <div className="row-main">
-              <div className="row-name">{openPeer.name}</div>
+              <div className="row-name">{openPeer.name}{openPeer.age ? `, ${openPeer.age}` : ""}</div>
               <div className="chat-sub">
                 {openPeer.typing ? <span className="typing">typing…</span>
                   : openPeer.online ? "online"
@@ -980,6 +1391,7 @@ export default function Home() {
             <div className="call-btns">
               <button className="icon-btn light" title="Audio call" aria-label="Audio call" onClick={() => startCall(openPeer, "audio")}>📞</button>
               <button className="icon-btn light" title="Video call" aria-label="Video call" onClick={() => startCall(openPeer, "video")}>🎥</button>
+              <button className="icon-btn light" title="Block" aria-label="Block this person" onClick={() => blockPeer(openPeer)}>🚫</button>
             </div>
           </header>
 
@@ -1022,6 +1434,26 @@ export default function Home() {
         </div>
       )}
 
+      {matchModal && (
+        <div className="overlay">
+          <div className="match-card">
+            <h2>It&apos;s a Match! 💘</h2>
+            <p>You and {matchModal.name} liked each other.</p>
+            <div className="match-photos">
+              <Avatar name={me.name} photo={me.photo} />
+              <span className="match-heart">❤️</span>
+              <Avatar name={matchModal.name} photo={matchModal.photo} />
+            </div>
+            <button className="primary-btn" onClick={() => { const m = matchModal; setMatchModal(null); openChat(m); }}>
+              💬 Send a message
+            </button>
+            <button className="link-btn match-keep" onClick={() => setMatchModal(null)}>
+              Keep discovering
+            </button>
+          </div>
+        </div>
+      )}
+
       {lightbox && (
         <div className="lightbox" onClick={() => setLightbox(null)}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -1032,7 +1464,7 @@ export default function Home() {
       {incoming && !call && (
         <div className="overlay">
           <div className="incoming-card">
-            <div className="avatar" style={{ background: avatarColor(incoming.caller.name) }}>{initials(incoming.caller.name)}</div>
+            <Avatar name={incoming.caller.name} photo={incoming.caller.photo} />
             <h2>{incoming.caller.name}</h2>
             <p>Incoming {incoming.type} call…</p>
             <div className="incoming-actions">
@@ -1059,7 +1491,7 @@ export default function Home() {
             <>
               <video ref={remoteVideoRef} autoPlay playsInline style={{ display: "none" }} />
               <div className="audio-stage">
-                <div className="avatar" style={{ background: avatarColor(call.peerName) }}>{initials(call.peerName)}</div>
+                <Avatar name={call.peerName} photo={call.peerPhoto} />
               </div>
             </>
           )}

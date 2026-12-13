@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import {
-  createMessage, getUserById, isTyping, listMessagesBetween,
-  markDelivered, touchUser, ONLINE_WINDOW_MS, type MessageKind,
+  areMatched, createMessage, getUserById, isBlockedEither, isTyping,
+  listMessagesBetween, markDelivered, touchUser, type MessageKind,
 } from "@/lib/store";
-import { currentUser } from "@/lib/auth";
+import { currentUser, profileCard } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
 // to roughly <= 1 MB before sending; voice notes are capped too. Videos are
 // capped at an 8 MB file: base64 inflates it ~33% to ~10.7 MB stored, safely
 // under MongoDB's 16 MB document limit.
-const CAPS: Record<MessageKind, number> = {
+const CAPS: Partial<Record<MessageKind, number>> = {
   text: 4_000,
   image: 1_500_000, // ~1.1 MB binary
   voice: 3_000_000, // ~2.2 MB binary
@@ -26,31 +26,36 @@ function shape(m: Awaited<ReturnType<typeof listMessagesBetween>>[number], meId:
   };
 }
 
-/** Messages with one peer + peer presence/typing. Polled by the chat screen. */
+/** Messages with one match + peer presence/typing. Polled by the chat screen. */
 export async function GET(req: Request) {
   const me = await currentUser();
   if (!me) return NextResponse.json({ error: "Not logged in." }, { status: 401 });
   await touchUser(me._id);
   const peerId = new URL(req.url).searchParams.get("peerId") ?? "";
   const peer = await getUserById(peerId);
-  if (!peer) return NextResponse.json({ error: "Contact not found." }, { status: 404 });
-  await markDelivered(me._id);
+  if (!peer) return NextResponse.json({ error: "Profile not found." }, { status: 404 });
+  if (await isBlockedEither(me._id, peerId))
+    return NextResponse.json({ error: "This conversation is unavailable." }, { status: 403 });
 
-  const [messages, typing] = await Promise.all([
+  const [messages, typing, matched] = await Promise.all([
     listMessagesBetween(me._id, peerId),
     isTyping(peerId, me._id),
+    areMatched(me._id, peerId),
   ]);
+  if (!matched && messages.length === 0)
+    return NextResponse.json(
+      { error: "You can only chat with your matches." },
+      { status: 403 }
+    );
+
+  await markDelivered(me._id);
   return NextResponse.json({
-    peer: {
-      id: peer._id, name: peer.name, mobile: peer.mobile,
-      online: Date.now() - peer.lastSeen < ONLINE_WINDOW_MS,
-      lastSeen: peer.lastSeen, typing,
-    },
+    peer: { ...profileCard(peer), typing },
     messages: messages.map((m) => shape(m, me._id)),
   });
 }
 
-/** Send a text / image / voice / video message. */
+/** Send a text / image / voice / video message to a match. */
 export async function POST(req: Request) {
   const me = await currentUser();
   if (!me) return NextResponse.json({ error: "Not logged in." }, { status: 401 });
@@ -64,10 +69,17 @@ export async function POST(req: Request) {
   if (!peerId || peerId === me._id)
     return NextResponse.json({ error: "Invalid contact." }, { status: 400 });
   if (!(await getUserById(peerId)))
-    return NextResponse.json({ error: "Contact not found." }, { status: 404 });
+    return NextResponse.json({ error: "Profile not found." }, { status: 404 });
+  if (await isBlockedEither(me._id, peerId))
+    return NextResponse.json({ error: "This conversation is unavailable." }, { status: 403 });
+  if (!(await areMatched(me._id, peerId)))
+    return NextResponse.json(
+      { error: "You can only message your matches." },
+      { status: 403 }
+    );
   if (!text.trim())
     return NextResponse.json({ error: "Message is empty." }, { status: 400 });
-  if (text.length > CAPS[kind])
+  if (text.length > (CAPS[kind] ?? 4_000))
     return NextResponse.json(
       {
         error:

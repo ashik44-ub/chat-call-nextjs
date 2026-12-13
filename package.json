@@ -1,1 +1,27 @@
-{"dependencies":{"bcryptjs":"^3.0.2","jose":"^6.1.0","mongodb":"^6.20.0","next":"^16.5.1","react":"^19.3.1","react-dom":"^19.3.1"},"devDependencies":{"@types/node":"^26.6.12","@types/react":"^19.3.3","@types/react-dom":"^19.3.0","typescript":"^7.0.2"},"name":"chat-call-nextjs","private":true,"scripts":{"build":"next build","dev":"next dev","start":"next start"},"type":"module","version":"1.0.0"}
+{
+  "dependencies": {
+    "bcryptjs": "^3.0.2",
+    "jose": "^6.1.0",
+    "mongodb": "^6.20.0",
+    "next": "^16.5.1",
+    "nodemailer": "^10.6.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/nodemailer": "^8.0.2",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^7.0.2"
+  },
+  "name": "matchcall",
+  "private": true,
+  "scripts": {
+    "build": "next build",
+    "dev": "next dev",
+    "start": "next start"
+  },
+  "type": "module",
+  "version": "2.0.0"
+}
