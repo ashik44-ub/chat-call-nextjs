@@ -62,6 +62,24 @@ export async function PUT(req: Request) {
     me.photo = photo;
   }
 
+  if (body.lat !== undefined || body.lng !== undefined) {
+    const lat = body.lat === null ? null : Number(body.lat);
+    const lng = body.lng === null ? null : Number(body.lng);
+    if (
+      (lat !== null && (!Number.isFinite(lat) || lat < -90 || lat > 90)) ||
+      (lng !== null && (!Number.isFinite(lng) || lng < -180 || lng > 180))
+    ) {
+      return NextResponse.json({ error: "Invalid location." }, { status: 400 });
+    }
+    // Round to ~1 km so the map shows an approximate area, not an exact spot
+    me.lat = lat === null ? null : Math.round(lat * 100) / 100;
+    me.lng = lng === null ? null : Math.round(lng * 100) / 100;
+    me.locationUpdatedAt = Date.now();
+  }
+  if (body.locationVisible !== undefined) {
+    me.locationVisible = body.locationVisible !== false;
+  }
+
   await saveUser(me);
   return NextResponse.json({ user: publicUser(me) });
 }

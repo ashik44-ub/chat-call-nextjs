@@ -47,10 +47,22 @@ export async function currentUser(): Promise<UserDoc | null> {
   try {
     const { payload } = await jwtVerify(token, secret());
     if (!payload.sub) return null;
-    return await getUserById(payload.sub);
+    const user = await getUserById(payload.sub);
+    if (!user || user.banned) return null; // banned accounts are locked out
+    return user;
   } catch {
     return null;
   }
+}
+
+/** Admin = role "admin" in the database, or email listed in ADMIN_EMAILS. */
+export function isAdmin(u: UserDoc): boolean {
+  if (u.role === "admin") return true;
+  const admins = (process.env.ADMIN_EMAILS ?? "")
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return !!u.email && admins.includes(u.email.toLowerCase());
 }
 
 /** My own account + profile (safe to send to me). */
@@ -66,6 +78,10 @@ export function publicUser(u: UserDoc) {
     city: u.city,
     interests: u.interests,
     photo: u.photo,
+    isAdmin: isAdmin(u),
+    lat: u.lat,
+    lng: u.lng,
+    locationVisible: u.locationVisible,
   };
 }
 
@@ -82,5 +98,8 @@ export function profileCard(u: UserDoc) {
     photo: u.photo,
     online: Date.now() - u.lastSeen < ONLINE_WINDOW_MS,
     lastSeen: u.lastSeen,
+    // Approximate map location, only when the user shares it (no ghost mode)
+    lat: u.locationVisible ? u.lat : null,
+    lng: u.locationVisible ? u.lng : null,
   };
 }

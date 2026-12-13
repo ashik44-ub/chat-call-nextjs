@@ -11,6 +11,12 @@ export async function POST(req: Request) {
   const password = String(body?.password ?? "");
 
   const user = email ? await getUserByEmail(email) : null;
+  if (user?.banned) {
+    return NextResponse.json(
+      { error: "This account has been banned by the admin." },
+      { status: 403 }
+    );
+  }
   if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
     return NextResponse.json(
       { error: "Wrong email or password." },

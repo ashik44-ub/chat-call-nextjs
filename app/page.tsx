@@ -1,20 +1,40 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import MapView, { distanceKm, fmtDistance } from "@/components/MapView";
 
 type CallType = "video" | "audio";
-type Tab = "discover" | "matches" | "chats" | "profile";
+type Tab = "discover" | "matches" | "chats" | "profile" | "admin";
 type AuthMode = "login" | "register" | "forgot" | "reset";
 
 interface Me {
   id: string; name: string; email: string;
   gender: string; age: number; lookingFor: string;
   bio: string; city: string; interests: string[]; photo: string;
+  isAdmin?: boolean;
+  lat: number | null; lng: number | null; locationVisible: boolean;
 }
 interface Card {
   id: string; name: string; age: number; gender: string; city: string;
   bio: string; interests: string[]; photo: string;
   online: boolean; lastSeen?: number;
+  lat: number | null; lng: number | null;
+}
+interface AdminUser {
+  id: string; name: string; email: string; gender: string; age: number;
+  city: string; bio: string; photo: string; role: string; isAdmin: boolean;
+  banned: boolean; online: boolean; lastSeen: number; createdAt: number;
+  hasLocation: boolean;
+}
+interface AdminChat {
+  userA: { id: string; name: string; photo: string; email: string };
+  userB: { id: string; name: string; photo: string; email: string };
+  messageCount: number;
+  lastMessage: { kind: string; preview: string; createdAt: number };
+}
+interface AdminThreadMsg {
+  id: string; fromId: string; fromName: string; kind: string;
+  body: string; durationSec: number; createdAt: number;
 }
 interface Match extends Card {
   matchedAt: number; unread: number;
@@ -219,6 +239,15 @@ export default function Home() {
   const [authBusy, setAuthBusy] = useState(false);
 
   const [tab, setTab] = useState<Tab>("discover");
+  const [discoverView, setDiscoverView] = useState<"cards" | "map">("cards");
+  const [searchQ, setSearchQ] = useState("");
+  const [locBusy, setLocBusy] = useState(false);
+  const [adminStats, setAdminStats] = useState<{ users: number; bannedUsers: number; matches: number; chats: number; messages: number; calls: number } | null>(null);
+  const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
+  const [adminChats, setAdminChats] = useState<AdminChat[]>([]);
+  const [adminSection, setAdminSection] = useState<"users" | "chats">("users");
+  const [adminQ, setAdminQ] = useState("");
+  const [adminThread, setAdminThread] = useState<{ userA: { id: string; name: string }; userB: { id: string; name: string }; messages: AdminThreadMsg[] } | null>(null);
   const [cards, setCards] = useState<Card[]>([]);
   const [cardsLoading, setCardsLoading] = useState(false);
   const [swiping, setSwiping] = useState(false);
@@ -312,10 +341,10 @@ export default function Home() {
       .finally(() => setLoading(false));
   }, [syncProfileForm]);
 
-  const loadCards = useCallback(async () => {
+  const loadCards = useCallback(async (q = "") => {
     setCardsLoading(true);
     try {
-      const d = await api("/api/discover");
+      const d = await api(`/api/discover${q ? `?q=${encodeURIComponent(q)}` : ""}`);
       setCards(d.cards);
     } catch { /* ignore */ } finally {
       setCardsLoading(false);
@@ -366,9 +395,10 @@ export default function Home() {
 
   useEffect(() => {
     if (!me) return;
-    if (tab === "discover") loadCards();
+    if (tab === "discover") loadCards(searchQ);
     if (tab === "matches") loadMatches();
     if (tab === "profile") loadBlocked();
+    if (tab === "admin") loadAdmin();
   }, [tab, me, loadCards, loadMatches, loadBlocked]);
 
   // ---- discover / swipe -------------------------------------------------------
@@ -463,6 +493,158 @@ export default function Home() {
       showToast(`${peer.name} unblocked.`);
       loadBlocked();
       loadMatches();
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  // ---- location / map ---------------------------------------------------------
+  async function shareLocation() {
+    if (!navigator.geolocation) {
+      showToast("Location is not supported on this device/browser.");
+      return;
+    }
+    setLocBusy(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const d = await api("/api/profile", {
+            method: "PUT",
+            body: JSON.stringify({
+              lat: pos.coords.latitude,
+              lng: pos.coords.longitude,
+              locationVisible: true,
+            }),
+          });
+          setMe(d.user);
+          syncProfileForm(d.user);
+          showToast("📍 Location shared — you are on the map now (approximate area).");
+          loadCards(searchQ);
+        } catch (e) {
+          showToast((e as Error).message);
+        } finally {
+          setLocBusy(false);
+        }
+      },
+      () => {
+        setLocBusy(false);
+        showToast("Location permission was denied. Allow location in your browser settings to appear on the map.");
+      },
+      { timeout: 15000 }
+    );
+  }
+
+  async function toggleGhostMode() {
+    if (!me) return;
+    try {
+      const d = await api("/api/profile", {
+        method: "PUT",
+        body: JSON.stringify({ locationVisible: !me.locationVisible }),
+      });
+      setMe(d.user);
+      showToast(d.user.locationVisible ? "👻 Ghost mode OFF — you are visible on the map." : "👻 Ghost mode ON — you are hidden from the map.");
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  async function likeFromMap(person: Card) {
+    try {
+      const d = await api("/api/swipe", {
+        method: "POST",
+        body: JSON.stringify({ toId: person.id, action: "like" }),
+      });
+      setCards((prev) => prev.filter((c) => c.id !== person.id));
+      if (d.matched && d.match) {
+        setMatchModal(d.match);
+        loadMatches();
+        loadConversations();
+      } else {
+        showToast(`❤️ You liked ${person.name}`);
+      }
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  // ---- admin ------------------------------------------------------------------
+  const loadAdmin = useCallback(async () => {
+    try {
+      const [stats, users, chats] = await Promise.all([
+        api("/api/admin/stats"),
+        api(`/api/admin/users${adminQ ? `?q=${encodeURIComponent(adminQ)}` : ""}`),
+        api("/api/admin/chats"),
+      ]);
+      setAdminStats(stats.stats);
+      setAdminUsers(users.users);
+      setAdminChats(chats.chats);
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adminQ]);
+
+  async function adminPatchUser(user: AdminUser, patch: { banned?: boolean; role?: string }) {
+    try {
+      await api("/api/admin/users", {
+        method: "PATCH",
+        body: JSON.stringify({ userId: user.id, ...patch }),
+      });
+      showToast(
+        patch.banned === true ? `🚫 ${user.name} banned.`
+        : patch.banned === false ? `✅ ${user.name} unbanned.`
+        : patch.role === "admin" ? `🛠️ ${user.name} is now an admin.`
+        : `${user.name} is no longer an admin.`
+      );
+      loadAdmin();
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  async function adminDeleteUser(user: AdminUser) {
+    if (!window.confirm(`Delete ${user.name} (${user.email}) and ALL their chats, matches and data? This cannot be undone.`)) return;
+    try {
+      await api("/api/admin/users", {
+        method: "DELETE",
+        body: JSON.stringify({ userId: user.id }),
+      });
+      showToast(`🗑️ ${user.name} deleted.`);
+      loadAdmin();
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  async function adminOpenThread(chat: AdminChat) {
+    try {
+      const d = await api(`/api/admin/chats/messages?userA=${chat.userA.id}&userB=${chat.userB.id}`);
+      setAdminThread(d);
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  async function adminDeleteChat(userA: string, userB: string, label: string) {
+    if (!window.confirm(`Delete the whole chat ${label}? All messages will be removed for both people.`)) return;
+    try {
+      const d = await api("/api/admin/chats", {
+        method: "DELETE",
+        body: JSON.stringify({ userA, userB }),
+      });
+      showToast(`🗑️ Chat deleted (${d.deleted} messages).`);
+      setAdminThread(null);
+      loadAdmin();
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
+  async function adminDeleteMessage(id: string) {
+    try {
+      await api(`/api/admin/messages/${id}`, { method: "DELETE" });
+      setAdminThread((t) => (t ? { ...t, messages: t.messages.filter((m) => m.id !== id) } : t));
+      showToast("🗑️ Message deleted.");
     } catch (e) {
       showToast((e as Error).message);
     }
@@ -1151,7 +1333,42 @@ export default function Home() {
 
           {tab === "discover" && (
             <div className="discover-wrap">
-              {cardsLoading && !topCard ? (
+              <div className="discover-tools">
+                <div className="search discover-search">
+                  <input
+                    placeholder="🔍 Search name, city or interest…"
+                    value={searchQ}
+                    onChange={(e) => setSearchQ(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") loadCards(searchQ); }}
+                  />
+                  <button className="refresh-btn" onClick={() => loadCards(searchQ)}>Search</button>
+                  {searchQ && (
+                    <button className="refresh-btn" onClick={() => { setSearchQ(""); loadCards(""); }}>✕</button>
+                  )}
+                </div>
+                <div className="segmented view-toggle">
+                  <button type="button" className={discoverView === "cards" ? "active" : ""} onClick={() => setDiscoverView("cards")}>🃏 Cards</button>
+                  <button type="button" className={discoverView === "map" ? "active" : ""} onClick={() => setDiscoverView("map")}>🗺️ Map</button>
+                </div>
+              </div>
+              {discoverView === "map" ? (
+                <>
+                  {me.lat === null && (
+                    <div className="map-share-banner">
+                      <span>📍 Share your location to see who is near you and appear on the map.</span>
+                      <button className="refresh-btn" disabled={locBusy} onClick={shareLocation}>
+                        {locBusy ? "Locating…" : "Share my location"}
+                      </button>
+                    </div>
+                  )}
+                  <MapView
+                    people={cards}
+                    myLat={me.lat}
+                    myLng={me.lng}
+                    onLike={(p) => likeFromMap(p as Card)}
+                  />
+                </>
+              ) : cardsLoading && !topCard ? (
                 <div className="empty">Finding people near you…</div>
               ) : !topCard ? (
                 <div className="empty">
@@ -1159,7 +1376,7 @@ export default function Home() {
                   Check back later, or widen your preference in <b>Profile</b> —
                   new people join all the time.
                   <br />
-                  <button className="refresh-btn" onClick={loadCards}>↻ Refresh</button>
+                  <button className="refresh-btn" onClick={() => loadCards(searchQ)}>↻ Refresh</button>
                 </div>
               ) : (
                 <>
@@ -1176,6 +1393,9 @@ export default function Home() {
                       <div className="card-info">
                         <h2>{topCard.name}{topCard.age ? `, ${topCard.age}` : ""}</h2>
                         {topCard.city && <p className="card-city">📍 {topCard.city}</p>}
+                        {me.lat !== null && me.lng !== null && topCard.lat !== null && topCard.lng !== null && (
+                          <p className="card-city">🧭 {fmtDistance(distanceKm(me.lat, me.lng, topCard.lat, topCard.lng))}</p>
+                        )}
                         {topCard.bio && <p className="card-bio">{topCard.bio}</p>}
                         {topCard.interests.length > 0 && (
                           <div className="chips">
@@ -1337,6 +1557,34 @@ export default function Home() {
                 </button>
               </form>
 
+              <div className="blocked-box">
+                <h3>🗺️ Map location</h3>
+                {me.lat === null ? (
+                  <>
+                    <p className="map-muted">Share your location to appear on the Discover map (Snapchat-style) and see who is near you. Only an approximate area (~1 km) is shown, never your exact spot.</p>
+                    <button className="refresh-btn" disabled={locBusy} onClick={shareLocation}>
+                      {locBusy ? "Locating…" : "📍 Share my location"}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <p className="map-muted">
+                      {me.locationVisible
+                        ? "✅ You are visible on the Discover map (approximate area)."
+                        : "👻 Ghost mode is ON — nobody can see you on the map."}
+                    </p>
+                    <div className="admin-actions">
+                      <button className="refresh-btn" disabled={locBusy} onClick={shareLocation}>
+                        {locBusy ? "Locating…" : "📍 Update location"}
+                      </button>
+                      <button className="refresh-btn" onClick={toggleGhostMode}>
+                        {me.locationVisible ? "👻 Ghost mode ON" : "👀 Become visible"}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+
               {blocked.length > 0 && (
                 <div className="blocked-box">
                   <h3>Blocked people</h3>
@@ -1351,6 +1599,95 @@ export default function Home() {
               )}
 
               <button className="logout-wide" onClick={logout}>Log out</button>
+            </div>
+          )}
+
+          {tab === "admin" && me.isAdmin && (
+            <div className="list profile-scroll">
+              <h2 className="admin-title">🛠️ Admin Panel</h2>
+              {adminStats && (
+                <div className="admin-stats">
+                  <div className="admin-stat"><b>{adminStats.users}</b><span>Users</span></div>
+                  <div className="admin-stat"><b>{adminStats.matches}</b><span>Matches</span></div>
+                  <div className="admin-stat"><b>{adminStats.chats}</b><span>Chats</span></div>
+                  <div className="admin-stat"><b>{adminStats.messages}</b><span>Messages</span></div>
+                  <div className="admin-stat"><b>{adminStats.calls}</b><span>Calls</span></div>
+                  <div className="admin-stat"><b>{adminStats.bannedUsers}</b><span>Banned</span></div>
+                </div>
+              )}
+              <div className="segmented view-toggle">
+                <button type="button" className={adminSection === "users" ? "active" : ""} onClick={() => setAdminSection("users")}>👥 Users</button>
+                <button type="button" className={adminSection === "chats" ? "active" : ""} onClick={() => setAdminSection("chats")}>💬 All Chats</button>
+                <button type="button" onClick={loadAdmin}>↻ Refresh</button>
+              </div>
+
+              {adminSection === "users" && (
+                <>
+                  <div className="search">
+                    <input
+                      placeholder="🔍 Search users by name, email or city…"
+                      value={adminQ}
+                      onChange={(e) => setAdminQ(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Enter") loadAdmin(); }}
+                    />
+                    <button className="refresh-btn" onClick={loadAdmin}>Search</button>
+                  </div>
+                  {adminUsers.length === 0 ? (
+                    <div className="empty">No users found.</div>
+                  ) : adminUsers.map((u) => (
+                    <div className="row admin-row" key={u.id}>
+                      <Avatar name={u.name} photo={u.photo} online={u.online} />
+                      <div className="row-main">
+                        <div className="row-name">
+                          {u.name}{u.age ? `, ${u.age}` : ""}
+                          {u.isAdmin && <span className="admin-badge">ADMIN</span>}
+                          {u.banned && <span className="admin-badge banned">BANNED</span>}
+                        </div>
+                        <div className="row-sub">{u.email}{u.city ? ` · 📍 ${u.city}` : ""}{u.hasLocation ? " · 🗺️ on map" : ""}</div>
+                        {u.id !== me.id && (
+                          <div className="admin-actions">
+                            {u.banned ? (
+                              <button className="refresh-btn" onClick={() => adminPatchUser(u, { banned: false })}>✅ Unban</button>
+                            ) : (
+                              <button className="refresh-btn danger" onClick={() => adminPatchUser(u, { banned: true })}>🚫 Ban</button>
+                            )}
+                            {u.role === "admin" ? (
+                              <button className="refresh-btn" onClick={() => adminPatchUser(u, { role: "user" })}>Remove admin</button>
+                            ) : (
+                              <button className="refresh-btn" onClick={() => adminPatchUser(u, { role: "admin" })}>🛠️ Make admin</button>
+                            )}
+                            <button className="refresh-btn danger" onClick={() => adminDeleteUser(u)}>🗑️ Delete user</button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </>
+              )}
+
+              {adminSection === "chats" && (
+                adminChats.length === 0 ? (
+                  <div className="empty">No chats in the app yet.</div>
+                ) : adminChats.map((c) => (
+                  <div className="row admin-row" key={`${c.userA.id}|${c.userB.id}`}>
+                    <div className="row-main">
+                      <div className="row-name">{c.userA.name} 💬 {c.userB.name}</div>
+                      <div className="row-sub">
+                        {c.messageCount} messages · {fmtListTime(c.lastMessage.createdAt)} · {c.lastMessage.preview}
+                      </div>
+                      <div className="admin-actions">
+                        <button className="refresh-btn" onClick={() => adminOpenThread(c)}>👁️ View chat</button>
+                        <button
+                          className="refresh-btn danger"
+                          onClick={() => adminDeleteChat(c.userA.id, c.userB.id, `between ${c.userA.name} and ${c.userB.name}`)}
+                        >
+                          🗑️ Delete chat
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           )}
 
@@ -1371,6 +1708,12 @@ export default function Home() {
               <span className="tab-icon">👤</span>
               Profile
             </button>
+            {me.isAdmin && (
+              <button className={tab === "admin" ? "active" : ""} onClick={() => setTab("admin")}>
+                <span className="tab-icon">🛠️</span>
+                Admin
+              </button>
+            )}
           </nav>
         </>
       )}
@@ -1430,6 +1773,48 @@ export default function Home() {
                 {recording ? "⏹" : "🎤"}
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {adminThread && (
+        <div className="overlay">
+          <div className="admin-thread-card">
+            <div className="admin-thread-head">
+              <h3>💬 {adminThread.userA.name} ↔ {adminThread.userB.name}</h3>
+              <button className="icon-btn" aria-label="Close" onClick={() => setAdminThread(null)}>✕</button>
+            </div>
+            <div className="admin-thread-msgs">
+              {adminThread.messages.length === 0 ? (
+                <div className="empty">No messages.</div>
+              ) : adminThread.messages.map((m) => (
+                <div className="admin-msg" key={m.id}>
+                  <div className="admin-msg-main">
+                    <b>{m.fromName}</b>{" "}
+                    <span className="admin-msg-time">{new Date(m.createdAt).toLocaleString()}</span>
+                    <div>
+                      {m.kind === "image" ? "📷 Photo"
+                        : m.kind === "voice" ? `🎤 Voice message (${fmtDuration(m.durationSec)})`
+                        : m.kind === "video" ? "🎥 Video"
+                        : m.body}
+                    </div>
+                  </div>
+                  <button
+                    className="refresh-btn danger"
+                    title="Delete this message"
+                    onClick={() => adminDeleteMessage(m.id)}
+                  >
+                    🗑️
+                  </button>
+                </div>
+              ))}
+            </div>
+            <button
+              className="logout-wide"
+              onClick={() => adminDeleteChat(adminThread.userA.id, adminThread.userB.id, `between ${adminThread.userA.name} and ${adminThread.userB.name}`)}
+            >
+              🗑️ Delete this whole chat
+            </button>
           </div>
         </div>
       )}

@@ -29,6 +29,15 @@ export interface UserDoc {
   city: string;
   interests: string[];
   photo: string; // data URL or ""
+  role: "user" | "admin";
+  banned: boolean;
+  /** Approximate location for the Discover map (rounded to ~1 km).
+   *  null until the user shares their location. */
+  lat: number | null;
+  lng: number | null;
+  /** Ghost mode: when false, the user is hidden from the map. */
+  locationVisible: boolean;
+  locationUpdatedAt: number;
   createdAt: number;
   lastSeen: number;
 }
@@ -173,6 +182,12 @@ function normalizeUser(u: UserDoc): UserDoc {
     city: u.city ?? "",
     interests: Array.isArray(u.interests) ? u.interests : [],
     photo: u.photo ?? "",
+    role: u.role ?? "user",
+    banned: u.banned ?? false,
+    lat: u.lat ?? null,
+    lng: u.lng ?? null,
+    locationVisible: u.locationVisible ?? true,
+    locationUpdatedAt: u.locationUpdatedAt ?? 0,
   };
 }
 
@@ -195,6 +210,12 @@ export async function createUser(input: {
     city: "",
     interests: [],
     photo: "",
+    role: "user",
+    banned: false,
+    lat: null,
+    lng: null,
+    locationVisible: true,
+    locationUpdatedAt: 0,
     createdAt: Date.now(),
     lastSeen: Date.now(),
   };
@@ -504,4 +525,60 @@ export async function setTyping(userId: string, peerId: string, typing: boolean)
 export async function isTyping(fromId: string, toId: string): Promise<boolean> {
   const doc = (await all<TypingDoc>("typing")).find((t) => t._id === fromId);
   return !!doc && doc.peerId === toId && Date.now() - doc.updatedAt < 4000;
+}
+
+
+// --- admin --------------------------------------------------------------------
+/** Delete every doc in a collection matching a predicate. Returns count. */
+export async function deleteWhere<T extends { _id: string }>(
+  name: CollName,
+  predicate: (doc: T) => boolean
+): Promise<number> {
+  const docs = await all<T>(name);
+  let n = 0;
+  for (const doc of docs) {
+    if (predicate(doc)) {
+      await remove(name, doc._id);
+      n++;
+    }
+  }
+  return n;
+}
+
+export async function listAllMessages(): Promise<MessageDoc[]> {
+  return (await all<MessageDoc>("messages")).sort((a, b) => a.createdAt - b.createdAt);
+}
+
+export async function listAllCalls(): Promise<CallDoc[]> {
+  return all<CallDoc>("calls");
+}
+
+export async function listAllSwipes(): Promise<SwipeDoc[]> {
+  return all<SwipeDoc>("swipes");
+}
+
+/** Delete a whole chat thread (all messages between two users). */
+export async function deleteChatBetween(a: string, b: string): Promise<number> {
+  return deleteWhere<MessageDoc>(
+    "messages",
+    (m) => (m.fromId === a && m.toId === b) || (m.fromId === b && m.toId === a)
+  );
+}
+
+export async function deleteMessageById(id: string): Promise<boolean> {
+  const exists = (await all<MessageDoc>("messages")).some((m) => m._id === id);
+  if (!exists) return false;
+  await remove("messages", id);
+  return true;
+}
+
+/** Delete a user and everything tied to them. */
+export async function deleteUserCascade(userId: string): Promise<void> {
+  await deleteWhere<MessageDoc>("messages", (m) => m.fromId === userId || m.toId === userId);
+  await deleteWhere<CallDoc>("calls", (c) => c.callerId === userId || c.calleeId === userId);
+  await deleteWhere<SwipeDoc>("swipes", (x) => x.fromId === userId || x.toId === userId);
+  await deleteWhere<BlockDoc>("blocks", (x) => x.fromId === userId || x.toId === userId);
+  await deleteWhere<ResetDoc>("resets", (x) => x.userId === userId);
+  await remove("typing", userId);
+  await remove("users", userId);
 }

@@ -812,3 +812,41 @@ button:focus-visible, input:focus-visible {
 }
 .call-entry span.missed { color: #d92d20; }
 .system-entry span { color: var(--green); }
+
+/* --- Discover search / map --- */
+.discover-tools { width: 100%; max-width: 420px; display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.discover-search { display: flex; gap: 6px; align-items: center; }
+.discover-search input { flex: 1; }
+.view-toggle { width: 100%; }
+.map-wrap { width: 100%; max-width: 640px; }
+.map-container { width: 100%; height: 62vh; min-height: 380px; border-radius: 18px; overflow: hidden; z-index: 0; box-shadow: 0 8px 30px rgba(0,0,0,.18); }
+.map-note { text-align: center; color: #64748b; font-size: 13px; margin-top: 8px; }
+.map-share-banner { width: 100%; max-width: 640px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412; border-radius: 14px; padding: 10px 14px; margin-bottom: 10px; font-size: 14px; }
+.map-muted { color: #64748b; font-size: 14px; margin: 6px 0 10px; }
+.map-marker-wrap { background: transparent; border: none; }
+.map-marker { width: 52px; height: 52px; border-radius: 50%; border: 3px solid #f43f5e; background: linear-gradient(135deg,#fb7185,#e11d48); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 15px; overflow: hidden; box-shadow: 0 4px 14px rgba(0,0,0,.35); }
+.map-marker img { width: 100%; height: 100%; object-fit: cover; }
+.map-marker.online { border-color: #22c55e; }
+.map-marker.me { border-color: #2563eb; background: linear-gradient(135deg,#60a5fa,#2563eb); font-size: 12px; }
+.map-popup { text-align: center; font-size: 14px; line-height: 1.5; }
+.map-popup .map-online { color: #16a34a; font-weight: 600; }
+.map-like-btn { margin-top: 8px; background: #e11d48; color: #fff; border: none; border-radius: 999px; padding: 8px 18px; font-weight: 700; cursor: pointer; }
+
+/* --- Admin --- */
+.admin-title { margin: 4px 0 10px; color: #0e2a47; }
+.admin-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+.admin-stat { background: #fff; border-radius: 14px; padding: 12px; text-align: center; box-shadow: 0 2px 10px rgba(0,0,0,.06); }
+.admin-stat b { display: block; font-size: 22px; color: #e11d48; }
+.admin-stat span { font-size: 12px; color: #64748b; }
+.admin-row { align-items: flex-start; }
+.admin-badge { margin-left: 8px; font-size: 10px; font-weight: 800; background: #2563eb; color: #fff; border-radius: 999px; padding: 2px 8px; vertical-align: middle; }
+.admin-badge.banned { background: #dc2626; }
+.admin-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.refresh-btn.danger { color: #dc2626; border-color: #fecaca; }
+.admin-thread-card { background: #fff; border-radius: 20px; width: min(560px, 94vw); max-height: 88vh; display: flex; flex-direction: column; padding: 16px; }
+.admin-thread-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.admin-thread-head h3 { margin: 0; font-size: 16px; }
+.admin-thread-msgs { overflow-y: auto; margin: 12px 0; display: flex; flex-direction: column; gap: 8px; }
+.admin-msg { display: flex; gap: 8px; align-items: flex-start; background: #f8fafc; border-radius: 12px; padding: 8px 10px; font-size: 14px; }
+.admin-msg-main { flex: 1; word-break: break-word; }
+.admin-msg-time { color: #94a3b8; font-size: 11px; }
