@@ -850,3 +850,5 @@ button:focus-visible, input:focus-visible {
 .admin-msg { display: flex; gap: 8px; align-items: flex-start; background: #f8fafc; border-radius: 12px; padding: 8px 10px; font-size: 14px; }
 .admin-msg-main { flex: 1; word-break: break-word; }
 .admin-msg-time { color: #94a3b8; font-size: 11px; }
+.bubble-del { background: none; border: none; cursor: pointer; font-size: 11px; padding: 0 0 0 4px; opacity: .55; }
+.bubble-del:hover { opacity: 1; }

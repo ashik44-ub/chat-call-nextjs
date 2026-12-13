@@ -640,6 +640,17 @@ export default function Home() {
     }
   }
 
+  async function deleteMyMessage(id: string) {
+    if (!window.confirm("Delete this message? It will be removed for both of you.")) return;
+    try {
+      await api(`/api/messages/${id}`, { method: "DELETE" });
+      setMessages((prev) => prev.filter((m) => m.id !== id));
+      loadConversations();
+    } catch (e) {
+      showToast((e as Error).message);
+    }
+  }
+
   async function adminDeleteMessage(id: string) {
     try {
       await api(`/api/admin/messages/${id}`, { method: "DELETE" });
@@ -1303,6 +1314,16 @@ export default function Home() {
           <span className="bubble-meta">
             {fmtTime(m.createdAt)}
             {m.fromMe && <Ticks delivered={m.delivered} read={m.read} />}
+            {m.fromMe && (
+              <button
+                className="bubble-del"
+                title="Delete this message"
+                aria-label="Delete this message"
+                onClick={() => deleteMyMessage(m.id)}
+              >
+                🗑️
+              </button>
+            )}
           </span>
         </div>
       </div>

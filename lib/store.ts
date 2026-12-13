@@ -582,3 +582,12 @@ export async function deleteUserCascade(userId: string): Promise<void> {
   await remove("typing", userId);
   await remove("users", userId);
 }
+
+/** Delete a message only if it belongs to the sender (unsend). */
+export async function deleteOwnMessage(id: string, userId: string): Promise<boolean> {
+  const msg = (await all<MessageDoc>("messages")).find((m) => m._id === id);
+  if (!msg || msg.fromId !== userId) return false;
+  if (msg.kind === "system" || msg.kind === "call") return false;
+  await remove("messages", id);
+  return true;
+}
